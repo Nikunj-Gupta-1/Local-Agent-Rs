@@ -209,6 +209,30 @@ impl Default for ProvidersConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
+pub struct ServerConfig {
+    /// Interface to bind in `--serve` remote workspace mode (`"0.0.0.0"` exposes localhost + Tailscale).
+    pub bind_host: String,
+    /// Persistent port in `--serve` mode (default `7860`).
+    pub port: u16,
+    /// Persistent access token for remote Tailscale Web/API access (auto-generated if empty).
+    pub access_token: String,
+    /// Allow seamless login from `127.0.0.1` / `::1` loopback without re-entering the token.
+    pub auto_auth_localhost: bool,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            bind_host: "0.0.0.0".to_string(),
+            port: 7860,
+            access_token: String::new(),
+            auto_auth_localhost: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct AppConfig {
     pub active_provider: ProviderKind,
     pub context_mode: ContextMode,
@@ -217,6 +241,7 @@ pub struct AppConfig {
     pub timeouts: TimeoutConfig,
     pub agents: AgentLoopConfig,
     pub providers: ProvidersConfig,
+    pub server: ServerConfig,
 }
 
 impl Default for AppConfig {
@@ -229,6 +254,7 @@ impl Default for AppConfig {
             timeouts: TimeoutConfig::default(),
             agents: AgentLoopConfig::default(),
             providers: ProvidersConfig::default(),
+            server: ServerConfig::default(),
         }
     }
 }

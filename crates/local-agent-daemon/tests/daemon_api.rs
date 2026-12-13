@@ -456,3 +456,201 @@ async fn daemon_crud_routes_config_sessions_workspace_memory_and_interrupt() {
     let body_text = run_resp.text().await.unwrap();
     assert!(body_text.contains("\"interrupted\""));
 }
+
+#[tokio::test]
+async fn daemon_serve_mode_cookie_auth_server_info_browse_and_static_web() {
+    use local_agent_daemon::auth::AuthConfig;
+    use local_agent_daemon::network::NetworkInfo;
+    use local_agent_daemon::{build_router_with_options, DaemonRouterOptions};
+    use std::net::SocketAddr;
+    use std::sync::RwLock;
+
+    let td = tempfile::tempdir().unwrap();
+    let ws = td.path().join("workspace");
+    let sub = ws.join("subproject");
+    let web_dir = td.path().join("web_dist");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(web_dir.join("assets")).unwrap();
+    std::fs::write(
+        web_dir.join("index.html"),
+        "<!doctype html><html><body>Local-Agent-Rs Web — 🚀</body></html>",
+    )
+    .unwrap();
+    std::fs::write(web_dir.join("assets/app.js"), "console.log('ok');").unwrap();
+
+    let mut cfg = AppConfig::default();
+    cfg.workspace.roots = vec![ws.clone()];
+    cfg.workspace.output_dir = td.path().join("output");
+    cfg.workspace.data_dir = td.path().join("data");
+    cfg.workspace.log_dir = td.path().join("logs");
+    let config_path = td.path().join("config.toml");
+    cfg.save_atomic(&config_path).unwrap();
+
+    let engine = Arc::new(
+        AgentEngine::new(
+            cfg,
+            Some(td.path().join("data/memory.db")),
+            Some(td.path().join("data/sessions.db")),
+            false,
+        )
+        .unwrap(),
+    );
+
+    let initial_token = "stage5b_test_token_123456";
+    let state = DaemonState {
+        engine,
+        config_path: Arc::new(config_path),
+        token: Arc::new(initial_token.to_string()),
+        shutdown: CancellationToken::new(),
+    };
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let opts = DaemonRouterOptions {
+        auth: AuthConfig {
+            token: Arc::new(RwLock::new(initial_token.to_string())),
+            auto_auth_localhost: false,
+        },
+        web_dir: Some(web_dir),
+        network: NetworkInfo {
+            hostname: "test-host".into(),
+            os: std::env::consts::OS.into(),
+            tailscale_ip: Some("100.64.0.10".into()),
+            tailscale_dns: Some("test-host.ts.net".into()),
+        },
+        bind_host: "0.0.0.0".into(),
+        port,
+        serve_mode: true,
+    };
+
+    let router = build_router_with_options(state, opts);
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let base = format!("http://127.0.0.1:{port}");
+    let client = Client::new();
+
+    // 1. Static SPA & assets served publicly with UTF-8 content-type
+    let idx = client.get(format!("{base}/")).send().await.unwrap();
+    assert_eq!(idx.status(), 200);
+    assert!(idx
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("utf-8"));
+    assert!(idx.text().await.unwrap().contains("Local-Agent-Rs Web — 🚀"));
+
+    let asset = client
+        .get(format!("{base}/assets/app.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(asset.status(), 200);
+    assert!(asset.text().await.unwrap().contains("console.log"));
+
+    // 2. Unauthenticated status -> false; wrong login -> 401
+    let st_unauth: Value = client
+        .get(format!("{base}/v1/auth/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st_unauth["authenticated"], false);
+
+    let bad_login = client
+        .post(format!("{base}/v1/auth/login"))
+        .json(&json!({ "token": "wrong" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_login.status(), 401);
+
+    // 3. Valid login sets HttpOnly cookie that unlocks /v1/server/info and /v1/workspace/browse
+    let ok_login = client
+        .post(format!("{base}/v1/auth/login"))
+        .json(&json!({ "token": initial_token }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_login.status(), 200);
+    let set_cookie = ok_login
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(set_cookie.contains("local_agent_session=") && set_cookie.contains("HttpOnly"));
+    let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+    let info: Value = client
+        .get(format!("{base}/v1/server/info"))
+        .header("cookie", &cookie_pair)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(info["tailscale_ip"], "100.64.0.10");
+    assert_eq!(info["tailscale_url"], format!("http://100.64.0.10:{port}"));
+    assert_eq!(info["web_ui_ready"], true);
+
+    let browse: Value = client
+        .get(format!(
+            "{base}/v1/workspace/browse?path={}",
+            ws.to_string_lossy()
+        ))
+        .header("cookie", &cookie_pair)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(browse["ok"], true);
+    assert!(browse["directories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["name"] == "subproject"));
+
+    // 4. Token rotation updates auth cleanly
+    let rot_resp = client
+        .post(format!("{base}/v1/server/token/rotate"))
+        .header("cookie", &cookie_pair)
+        .json(&json!({ "token": "rotated_custom_pass_99" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rot_resp.status(), 200);
+    let rot_info: Value = rot_resp.json().await.unwrap();
+    assert_eq!(rot_info["access_token"], "rotated_custom_pass_99");
+
+    // Old cookie now rejected -> 401; new Bearer works -> 200
+    let old_denied = client
+        .get(format!("{base}/v1/state"))
+        .header("cookie", &cookie_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old_denied.status(), 401);
+
+    let new_ok = client
+        .get(format!("{base}/v1/state"))
+        .bearer_auth("rotated_custom_pass_99")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(new_ok.status(), 200);
+}

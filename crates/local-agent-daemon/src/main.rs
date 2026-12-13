@@ -1,32 +1,65 @@
 use clap::Parser;
 use local_agent_core::agents::engine::AgentEngine;
 use local_agent_core::config::{expand_tilde, AppConfig};
-use local_agent_daemon::auth::generate_token;
-use local_agent_daemon::{build_router, DaemonState};
+use local_agent_daemon::auth::{generate_remote_token, generate_token, AuthConfig};
+use local_agent_daemon::network::detect_network_info;
+use local_agent_daemon::static_web::discover_web_dist;
+use local_agent_daemon::{build_router_with_options, DaemonRouterOptions, DaemonState};
 use serde_json::json;
 use std::io::{Read, Write};
+use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Parser)]
-#[command(name = "local-agent-daemon", version, about = "Authenticated HTTP/SSE daemon for Local Agent")]
+#[command(
+    name = "local-agent-daemon",
+    version,
+    about = "Authenticated HTTP/SSE daemon & Tailscale-ready remote Web GUI host for Local Agent"
+)]
 struct Args {
     /// Path to config.toml
     #[arg(long)]
     config: Option<PathBuf>,
-    /// Bind port (defaults to 0 = OS ephemeral port)
-    #[arg(long, default_value_t = 0)]
-    port: u16,
-    /// Disable automatic shutdown when stdin reaches EOF
+
+    /// Run as a persistent remote workspace + Web GUI server (accessible locally & over Tailscale)
+    #[arg(long, default_value_t = false)]
+    serve: bool,
+
+    /// Bind host address (default: 0.0.0.0 in --serve mode, 127.0.0.1 in sidecar mode)
+    #[arg(long)]
+    bind: Option<String>,
+
+    /// Bind port (default: config server.port [7860] in --serve mode, 0 ephemeral in sidecar mode)
+    #[arg(long)]
+    port: Option<u16>,
+
+    /// Explicit access token override (or set LOCAL_AGENT_TOKEN env var)
+    #[arg(long)]
+    token: Option<String>,
+
+    /// Explicit path to built web/dist frontend directory
+    #[arg(long)]
+    web_dir: Option<PathBuf>,
+
+    /// Optional PID file path (defaults to <data_dir>/daemon.pid in --serve mode)
+    #[arg(long)]
+    pid_file: Option<PathBuf>,
+
+    /// Disable seamless localhost auto-auth in --serve mode (require token even on 127.0.0.1)
+    #[arg(long, default_value_t = false)]
+    no_localhost_auto_auth: bool,
+
+    /// Disable automatic shutdown when stdin reaches EOF (automatically true in --serve mode)
     #[arg(long, default_value_t = false)]
     no_stdin_watch: bool,
 }
 
 #[tokio::main]
 async fn main() {
-    // Route all diagnostic tracing exclusively to stderr so stdout carries ONLY the JSON handshake.
+    // Route diagnostic tracing to stderr so stdout stays clean for JSON readiness handshakes.
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
     tracing_subscriber::fmt()
@@ -40,13 +73,68 @@ async fn main() {
         .map(|p| expand_tilde(&p))
         .unwrap_or_else(AppConfig::default_config_path);
 
-    let cfg = match AppConfig::load(&config_path) {
+    let mut cfg = match AppConfig::load(&config_path) {
         Ok(c) => c,
         Err(err) => {
             tracing::error!("Failed to load config from {}: {err}", config_path.display());
             std::process::exit(2);
         }
     };
+
+    let bind_host = args.bind.unwrap_or_else(|| {
+        if args.serve {
+            if cfg.server.bind_host.trim().is_empty() {
+                "0.0.0.0".to_string()
+            } else {
+                cfg.server.bind_host.clone()
+            }
+        } else {
+            "127.0.0.1".to_string()
+        }
+    });
+
+    let default_port = if args.serve {
+        if cfg.server.port == 0 { 7860 } else { cfg.server.port }
+    } else {
+        0
+    };
+    let requested_port = args.port.unwrap_or(default_port);
+
+    let env_token = std::env::var("LOCAL_AGENT_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let token_str = if let Some(t) = args.token.filter(|s| !s.trim().is_empty()) {
+        t.trim().to_string()
+    } else if let Some(t) = env_token {
+        t
+    } else if args.serve {
+        if cfg.server.access_token.trim().is_empty() {
+            let fresh = generate_remote_token();
+            cfg.server.access_token = fresh.clone();
+            if let Err(err) = cfg.save_atomic(&config_path) {
+                tracing::warn!("Could not persist generated access token: {err}");
+            }
+            fresh
+        } else {
+            cfg.server.access_token.trim().to_string()
+        }
+    } else {
+        generate_token()
+    };
+
+    let auto_auth_localhost =
+        args.serve && cfg.server.auto_auth_localhost && !args.no_localhost_auto_auth;
+
+    let data_dir = cfg.resolved_data_dir();
+    let pid_file_path = args.pid_file.or_else(|| {
+        if args.serve {
+            Some(data_dir.join("daemon.pid"))
+        } else {
+            None
+        }
+    });
 
     let engine = match AgentEngine::new(cfg, None, None, true) {
         Ok(e) => Arc::new(e),
@@ -56,10 +144,10 @@ async fn main() {
         }
     };
 
-    let listener = match TcpListener::bind(("127.0.0.1", args.port)).await {
+    let listener = match TcpListener::bind((bind_host.as_str(), requested_port)).await {
         Ok(l) => l,
         Err(err) => {
-            tracing::error!("Failed to bind 127.0.0.1:{}: {err}", args.port);
+            tracing::error!("Failed to bind {bind_host}:{requested_port}: {err}");
             std::process::exit(3);
         }
     };
@@ -72,29 +160,78 @@ async fn main() {
         }
     };
 
-    let token = Arc::new(generate_token());
+    let network = detect_network_info();
+    let web_dir = discover_web_dist(args.web_dir.as_deref());
+    let token_arc = Arc::new(token_str.clone());
     let shutdown = CancellationToken::new();
 
     let state = DaemonState {
         engine: engine.clone(),
         config_path: Arc::new(config_path),
-        token: token.clone(),
+        token: token_arc,
         shutdown: shutdown.clone(),
     };
 
-    let app = build_router(state);
+    let opts = DaemonRouterOptions {
+        auth: AuthConfig {
+            token: Arc::new(RwLock::new(token_str.clone())),
+            auto_auth_localhost,
+        },
+        web_dir: web_dir.clone(),
+        network: network.clone(),
+        bind_host: bind_host.clone(),
+        port,
+        serve_mode: args.serve,
+    };
+
+    let app = build_router_with_options(state, opts);
+
+    if let Some(ref pid_path) = pid_file_path {
+        if let Some(parent) = pid_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let pid_meta = json!({
+            "pid": std::process::id(),
+            "port": port,
+            "bind_host": bind_host,
+            "local_url": format!("http://127.0.0.1:{port}"),
+            "tailscale_url": network.tailscale_ip.as_ref().map(|ip| format!("http://{ip}:{port}")),
+        });
+        let _ = std::fs::write(pid_path, pid_meta.to_string());
+    }
 
     // Emit single-line JSON readiness handshake on stdout, then flush immediately.
     let handshake = json!({
         "status": "ready",
+        "mode": if args.serve { "serve" } else { "sidecar" },
+        "bind_host": bind_host,
         "port": port,
-        "token": token.as_ref(),
+        "token": token_str,
+        "local_url": format!("http://127.0.0.1:{port}"),
+        "tailscale_url": network.tailscale_ip.as_ref().map(|ip| format!("http://{ip}:{port}")),
+        "web_ui_ready": web_dir.is_some(),
         "version": env!("CARGO_PKG_VERSION"),
     });
     println!("{handshake}");
     let _ = std::io::stdout().flush();
 
-    if !args.no_stdin_watch {
+    if args.serve {
+        eprintln!("Local-Agent-Rs Workspace Server v{} ready", env!("CARGO_PKG_VERSION"));
+        eprintln!("  Local (this laptop): http://127.0.0.1:{port}");
+        if let Some(ref ip) = network.tailscale_ip {
+            eprintln!("  Tailscale (phone/Mac): http://{ip}:{port}");
+        }
+        if let Some(ref dns) = network.tailscale_dns {
+            eprintln!("  Tailscale MagicDNS:    http://{dns}:{port}");
+        }
+        if let Some(ref wd) = web_dir {
+            eprintln!("  Web GUI assets:        {}", wd.display());
+        } else {
+            eprintln!("  Web GUI assets:        not built yet (run `cd web && npm run build`)");
+        }
+    }
+
+    if !args.serve && !args.no_stdin_watch {
         let cancel_stdin = shutdown.clone();
         let engine_stdin = engine.clone();
         std::thread::spawn(move || {
@@ -122,10 +259,18 @@ async fn main() {
         }
     });
 
-    if let Err(err) = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown.cancelled_owned())
-        .await
-    {
+    let serve_result = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown.cancelled_owned())
+    .await;
+
+    if let Some(ref pid_path) = pid_file_path {
+        let _ = std::fs::remove_file(pid_path);
+    }
+
+    if let Err(err) = serve_result {
         tracing::error!("Daemon HTTP server error: {err}");
         std::process::exit(4);
     }

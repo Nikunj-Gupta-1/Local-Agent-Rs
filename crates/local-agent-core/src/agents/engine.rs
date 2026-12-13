@@ -194,6 +194,18 @@ impl AgentEngine {
         self.active_session_id.lock().expect("session id mutex").clone()
     }
 
+    pub fn active_history(&self) -> Vec<ChatMessage> {
+        self.session_history
+            .lock()
+            .expect("session history mutex")
+            .messages
+            .clone()
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.active_run.lock().expect("active run mutex").is_some()
+    }
+
     pub fn list_sessions(&self, limit: usize) -> Vec<SessionSummary> {
         self.session_store.list_sessions(limit).unwrap_or_default()
     }

@@ -1,0 +1,17 @@
+{
+  "name": "Local-Agent-Rs Workspace",
+  "short_name": "Local Agent",
+  "description": "Remote multi-agent local AI coding workspace over Tailscale",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b0f17",
+  "theme_color": "#0b0f17",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

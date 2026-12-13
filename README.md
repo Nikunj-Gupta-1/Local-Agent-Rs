@@ -1,23 +1,24 @@
 # Local-Agent-Rs
 
-Clean-slate, multi-agent local AI workspace assistant written in **Rust (`edition = "2024"`)** with a local CLI and an authenticated HTTP + strict UTF-8 SSE daemon ready for native desktop UIs.
+Clean-slate, multi-agent local AI coding & workspace platform written in **Rust (`edition = "2024"`)** with a terminal CLI, an authenticated dual-mode HTTP + strict UTF-8 SSE daemon, and a responsive **Laptop + Mobile Phone Web GUI (PWA)** accessible both locally and remotely over **Tailscale**.
 
 ---
 
-## Project Status & Platform Handoff
+## Project Status
 
-- **Completed (Stages 1–4):** Core engine (`local-agent-core`), terminal CLI (`local-agent-cli`), and authenticated sidecar daemon (`local-agent-daemon`) are complete and verified.
-- **Current Development Direction:** Development is continuing on **Windows 11** (on a headless PC running **Magnitude**, **LM Studio**, and **Ollama** locally, accessible via Tailscale IP & VNC).
-- **Optional Future macOS Build:** All core/daemon `/v1/*` APIs and Unix code paths (`#[cfg(...)]`) are kept cross-platform. Whenever desired later, this repository can be pulled back onto macOS to build the native SwiftUI macOS app on top of the exact same `local-agent-daemon`.
+- **Complete & Deployed on Windows 11 (Stages 1–6):**
+  - Core engine (`local-agent-core`), terminal CLI (`local-agent-cli`), dual-mode sidecar + remote workspace daemon (`local-agent-daemon`), and responsive Web GUI / PWA (`web/` — React 19, Vite 8, TypeScript 7, Tailwind CSS v4).
+  - Turns a Windows 11 PC running local models (**Magnitude**, **LM Studio**, **Ollama**) into an always-available remote AI workspace accessible from your **iPhone**, **MacBook**, or other laptops over **Tailscale**, while also opening cleanly right on the host laptop itself.
+  - Does **not** lock up Magnitude, LM Studio, or Ollama — acts purely as an HTTP client and makes zero background inference calls while idle.
+- **Optional Future macOS SwiftUI Build Preserved:** All Windows hooks remain gated behind `#[cfg(windows)]` and the `/v1/*` API + `--port 0` sidecar handshake stays backward-compatible for building the optional native SwiftUI macOS app later (see Appendix in [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md)).
 
 See:
 - [`PROGRESS.md`](PROGRESS.md) — Stage-by-stage completion log & verification evidence
-- [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md) — Full architecture, Windows 11 roadmap, and preserved macOS SwiftUI appendix
-- [`docs/CONTINUE_ON_WINDOWS.md`](docs/CONTINUE_ON_WINDOWS.md) — Ready-to-use prompt to resume development in Antigravity on Windows 11
+- [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md) — Full architecture, remote Tailscale design, and preserved macOS SwiftUI appendix
 
 ---
 
-## Architecture & Crates
+## Architecture
 
 ```text
 crates/
@@ -27,43 +28,98 @@ crates/
 │                         # SQLite FTS5 + vector RAG memory, SessionStore (F3),
 │                         # non-deadlocking HitlGate, and Planner/Executor/Critic engine
 ├── local-agent-cli/      # Terminal REPL, slash commands, setup wizard, ANSI diff/metrics UI
-└── local-agent-daemon/   # Localhost axum HTTP/JSON + explicit charset=utf-8 SSE sidecar
-                          # with per-launch Bearer token and stdin-EOF auto-shutdown
+└── local-agent-daemon/   # Dual-mode axum HTTP/JSON + strict UTF-8 SSE server:
+                          #   --serve:   persistent localhost + Tailscale host serving `web/dist`
+                          #              with cookie + Bearer auth, QR pairing & remote folder browser
+                          #   (default): 127.0.0.1:0 ephemeral sidecar + stdout JSON handshake
+web/                      # Responsive Laptop & Phone Web GUI + Installable PWA
+                          # (React 19 + Vite 8 + TypeScript 7 + Tailwind CSS v4 + KaTeX + QR)
+scripts/                  # Windows 11 start/stop/status/open-gui/service/firewall scripts (.ps1 & .cmd)
 ```
 
 ### Supported AI Providers (5)
 1. **Magnitude** (`/inference/v1`, supports bare IP normalization such as `100.91.164.14`)
-2. **OpenRouter** (OpenRouter attribution headers + API key support)
-3. **OpenAI-Compatible / LM Studio**
-4. **Local Ollama** (NDJSON `/api/chat` + optional local embeddings)
+2. **OpenAI-Compatible / LM Studio** (`http://127.0.0.1:1234/v1`)
+3. **Local Ollama** (NDJSON `/api/chat` + optional local embeddings)
+4. **OpenRouter** (attribution headers + API key support)
 5. **Google Gemini** (`streamGenerateContent?alt=sse` + function declarations)
 
 ### Key Highlights (`F1`–`F6`)
-- **Zero UTF-8 Mojibake:** Byte-level incremental UTF-8 stream decoder (`Utf8LineBuffer`) + explicit `text/event-stream; charset=utf-8` SSE framing eliminates `â€”`/`â€™` corruption.
+- **Zero UTF-8 Mojibake:** Incremental byte-level UTF-8 decoding (`Utf8LineBuffer`), explicit `text/event-stream; charset=utf-8` SSE framing, and `TextDecoder("utf-8")` in the browser eliminate `â€”`/`â€™` corruption.
+- **Responsive Desktop & Mobile Design:** 3-pane desktop layout (Sessions/Files sidebar + Chat Canvas + Live Inspector) adapting cleanly to `100dvh` mobile phone screens with slide-over drawers, touch-friendly approvals, QR code pairing, and "Add to Home Screen" PWA support.
 - **F1 (`search_in_files`):** Bounded ripgrep-style regex/literal content search across workspaces.
 - **F2 (`write_file`):** Workspace-guarded file creation with atomic parent setup and HITL diff approval.
-- **F3 (`SessionStore`):** SQLite multi-session persistence with CRUD and auto-titling.
-- **F4 (`DiffPreview`):** Structured before/after diff previews attached to `edit_file_lines` and `write_file` HITL approvals.
-- **F5 (`UsageMetrics`):** Live `tok/s`, TTFT (`ttft_ms`), and context utilization telemetry.
-- **F6 (`list_workspace_tree`):** Expandable workspace file tree and guarded file preview/stat routes.
+- **F3 (`SessionStore`):** SQLite multi-session persistence with CRUD and auto-titling synced across devices.
+- **F4 (`DiffPreview`):** Visual before/after diff previews attached to `edit_file_lines` and `write_file` HITL approval cards.
+- **F5 (`UsageMetrics`):** Live `tok/s`, TTFT (`ttft_ms`), and context utilization telemetry bar.
+- **F6 (`list_workspace_tree` & Remote Folder Switcher):** Expandable workspace file tree, syntax-highlighted Quick Preview, `@Mention`, and remote host folder browser (`GET /v1/workspace/browse`).
 
 ---
 
-## Quick Start (Rust CLI & Daemon)
+## Windows 11 Deployment & Usage
 
-```bash
-# Build workspace & run offline tests
+### Build Everything
+```powershell
+# 1. Build responsive Web GUI / PWA
+cd web
+npm.cmd install
+npm.cmd run build
+cd ..
+
+# 2. Build optimized Rust CLI & Daemon
+cargo build --release --workspace
+```
+
+### Run, View on Laptop, Check Status & Stop Cleanly
+All scripts include `.cmd` wrappers so they work even under Windows PowerShell's default Restricted execution policy:
+
+```powershell
+# Register & start persistent background service (auto-starts at Windows login, survives terminal close)
+.\scripts\install-service.cmd
+
+# Open the Web GUI right on this Windows 11 laptop in a native desktop app window
+.\scripts\open-gui.cmd
+
+# Check live status, URLs (Local + Tailscale + MagicDNS), and remote access token
+.\scripts\status-workspace.cmd
+
+# Start manually (without logon auto-start)
+.\scripts\start-workspace.cmd
+
+# Stop cleanly at any time (sends graceful HTTP shutdown, cancels active runs, flushes SQLite)
+.\scripts\stop-workspace.cmd
+
+# Stop AND remove automatic Windows logon startup task
+.\scripts\uninstall-service.cmd
+```
+
+### Accessing from iPhone or MacBook over Tailscale
+1. Click **Tailscale QR** (green Wi-Fi icon) in the top bar on this laptop to scan the pairing QR code from your phone — or open `http://<tailscale-ip>:7860` and enter the Access Token shown by `.\scripts\status-workspace.cmd`.
+2. **If Windows Defender Firewall blocks inbound port `7860` from other Tailscale devices**, choose either:
+   - **Option A (Tailscale-only Firewall Rule — run once in Administrator PowerShell):**
+     ```powershell
+     powershell -ExecutionPolicy Bypass -File .\scripts\setup-firewall.ps1
+     ```
+     Allows inbound TCP `7860` strictly from the Tailscale subnet (`100.64.0.0/10`) and `127.0.0.1`.
+   - **Option B (Trusted Tailscale HTTPS — no firewall rule needed):**
+     Enable Serve on your tailnet once, then run:
+     ```powershell
+     tailscale serve --bg 7860
+     ```
+3. **iPhone PWA Install:** Open the workspace URL in Safari → tap **Share** → **Add to Home Screen**.
+
+---
+
+## Quick Start (Rust CLI & Tests)
+
+```powershell
+# Lint & run offline test suite
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
 # Check provider connectivity
-cargo run -p local-agent-cli -- --provider magnitude --url 127.0.0.1 --model default test-provider
+.\target\release\local-agent-cli.exe --provider magnitude --url 127.0.0.1 test-provider
 
-# Interactive REPL
-cargo run -p local-agent-cli
-
-# Single non-interactive run
-cargo run -p local-agent-cli -- --provider ollama --model qwen2.5-coder run "Inspect Cargo.toml and summarize the workspace."
-
-# Start authenticated local daemon (prints JSON {port, token} readiness handshake on stdout)
-cargo run -p local-agent-daemon
+# Interactive terminal REPL
+.\target\release\local-agent-cli.exe
 ```
