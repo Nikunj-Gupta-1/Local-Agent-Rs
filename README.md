@@ -114,6 +114,22 @@ All scripts include `.cmd` wrappers so they work even under Windows PowerShell's
 
 ---
 
+## macOS Foreground Usage (Same Web GUI, On-Demand)
+
+On macOS (daily laptop), `Local-Agent-Rs` runs strictly in the **foreground inside Terminal**—no background `launchd` service—so closing the Terminal window or pressing `Ctrl+C` stops the app cleanly:
+
+```bash
+# Build Web GUI + Release Rust binaries
+./scripts/macos/build.sh
+
+# Start in foreground and open the Web GUI window (Ctrl+C or closing Terminal stops it)
+./scripts/macos/run.sh
+```
+
+Or double-click `scripts/macos/Local-Agent.command` from Finder. Once open, set your **Magnitude** (`http://<tailscale-ip>:10100/inference/v1`), **LM Studio** (`http://<tailscale-ip>:1234/v1`), or **Ollama** (`http://<tailscale-ip>:11434`) URL in **Settings** to use the remote models running on your Windows PC over Tailscale.
+
+---
+
 ## Quick Start (Rust CLI & Tests)
 
 ```powershell

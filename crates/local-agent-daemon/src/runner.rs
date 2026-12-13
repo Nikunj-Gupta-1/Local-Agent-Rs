@@ -280,9 +280,38 @@ pub async fn run_daemon(args: DaemonArgs, headless_service: bool) {
         let cancel_sig = shutdown.clone();
         let engine_sig = engine.clone();
         tokio::spawn(async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{signal, SignalKind};
+                let mut sighup = signal(SignalKind::hangup()).ok();
+                let mut sigterm = signal(SignalKind::terminate()).ok();
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = async {
+                        if let Some(ref mut s) = sighup {
+                            s.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {}
+                    _ = async {
+                        if let Some(ref mut s) = sigterm {
+                            s.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {}
+                }
                 engine_sig.interrupt();
                 cancel_sig.cancel();
+            }
+
+            #[cfg(not(unix))]
+            {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    engine_sig.interrupt();
+                    cancel_sig.cancel();
+                }
             }
         });
     }

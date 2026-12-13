@@ -950,6 +950,42 @@ async fn workspace_browse(
         }
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        let home_mac = expand_tilde(Path::new("~"));
+        if home_mac.is_dir() && home_mac != Path::new("~") {
+            let clean_home = std::fs::canonicalize(&home_mac)
+                .map(strip_windows_verbatim)
+                .unwrap_or(home_mac);
+            for sub in ["Downloads", "Developer"] {
+                let sub_path = clean_home.join(sub);
+                if sub_path.is_dir() {
+                    shortcuts.push(json!({"label": sub, "path": sub_path.to_string_lossy()}));
+                }
+            }
+        }
+
+        if let Ok(vols) = std::fs::read_dir("/Volumes") {
+            let mut mounts: Vec<(String, String)> = vols
+                .filter_map(|e| e.ok())
+                .filter(|e| e.path().is_dir())
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if name.starts_with('.') || name.is_empty() {
+                        return None;
+                    }
+                    Some((name, e.path().to_string_lossy().into_owned()))
+                })
+                .collect();
+            mounts.sort_by_key(|a| a.0.to_ascii_lowercase());
+            for (name, path_str) in mounts.into_iter().take(12) {
+                shortcuts.push(json!({"label": name, "path": path_str}));
+            }
+        }
+
+        shortcuts.push(json!({"label": "Root (/)", "path": "/"}));
+    }
+
     Json(json!({
         "ok": true,
         "path": target.to_string_lossy(),

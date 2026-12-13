@@ -898,7 +898,7 @@ export function FolderBrowserModal({
   return (
     <ModalShell
       title="Switch Remote Workspace Folder"
-      subtitle="Browse folders directly on the Windows 11 host from any device"
+      subtitle="Browse folders directly on the host machine from any device"
       icon={<Folder className="w-4 h-4" />}
       onClose={onClose}
     >
@@ -1040,10 +1040,23 @@ export function ConnectModal({ onClose }: { onClose: () => void }) {
     }
   }
 
+  const hostLabel =
+    info?.os === 'macos'
+      ? 'Mac'
+      : info?.os === 'linux'
+        ? 'Linux host'
+        : 'Windows laptop';
+  const localMachineLabel =
+    info?.os === 'macos'
+      ? 'This Mac'
+      : info?.os === 'linux'
+        ? 'This Linux Host'
+        : 'This Windows 11 Laptop';
+
   return (
     <ModalShell
       title="Remote Access & Tailscale Pairing"
-      subtitle="Open this workspace on your iPhone, MacBook, or this Windows laptop"
+      subtitle={`Open this workspace on your iPhone, other devices, or this ${hostLabel}`}
       icon={<Wifi className="w-4 h-4" />}
       onClose={onClose}
     >
@@ -1103,7 +1116,7 @@ export function ConnectModal({ onClose }: { onClose: () => void }) {
               <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3">
                 <div className="text-[10px] uppercase tracking-wider text-slate-500 flex items-center gap-1.5 mb-1">
                   <Laptop className="w-3.5 h-3.5 text-indigo-400" />
-                  Local URL (This Windows 11 Laptop)
+                  Local URL ({localMachineLabel})
                 </div>
                 <div className="flex items-center justify-between gap-2">
                   <code className="font-mono text-slate-700 dark:text-slate-200">

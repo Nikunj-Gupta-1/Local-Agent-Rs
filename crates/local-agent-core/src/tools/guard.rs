@@ -123,6 +123,7 @@ pub fn canonical_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
         .collect()
 }
 
+#[allow(clippy::needless_bool)]
 fn path_is_within(target: &Path, root: &Path) -> bool {
     if target == root || target.starts_with(root) {
         return true;

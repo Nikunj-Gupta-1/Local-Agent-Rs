@@ -16,6 +16,7 @@ pub fn detect_network_info() -> NetworkInfo {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+        .or_else(detect_os_hostname)
         .unwrap_or_else(|| "local-agent-host".to_string());
 
     let tailscale_ip = run_tailscale_cmd(&["ip", "-4"])
@@ -47,18 +48,53 @@ fn detect_tailscale_dns() -> Option<String> {
         })
 }
 
+#[cfg(target_os = "macos")]
+fn detect_os_hostname() -> Option<String> {
+    for (bin, args) in [("scutil", &["--get", "LocalHostName"][..]), ("hostname", &["-s"][..])] {
+        if let Ok(out) = Command::new(bin).args(args).output()
+            && out.status.success()
+            && let Ok(text) = String::from_utf8(out.stdout)
+        {
+            let trimmed = text.trim().to_string();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn detect_os_hostname() -> Option<String> {
+    None
+}
+
 fn run_tailscale_cmd(args: &[&str]) -> Option<String> {
-    let mut cmd = Command::new("tailscale");
-    cmd.args(args);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+    #[cfg(target_os = "macos")]
+    let candidates = [
+        "tailscale",
+        "/usr/local/bin/tailscale",
+        "/opt/homebrew/bin/tailscale",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+    ];
+    #[cfg(not(target_os = "macos"))]
+    let candidates = ["tailscale"];
+
+    for bin in candidates {
+        let mut cmd = Command::new(bin);
+        cmd.args(args);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        if let Ok(output) = cmd.output()
+            && output.status.success()
+            && let Ok(text) = String::from_utf8(output.stdout)
+        {
+            return Some(text);
+        }
     }
-    let output = cmd.output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8(output.stdout).ok()
+    None
 }
