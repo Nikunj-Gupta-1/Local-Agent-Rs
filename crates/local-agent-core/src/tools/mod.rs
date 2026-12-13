@@ -183,7 +183,7 @@ pub fn tools_schema(subset: ToolSubset) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "alert_user",
-                "description": "Send a native macOS notification to the user for status updates or attention.",
+                "description": "Send a native desktop notification to the user for status updates or attention.",
                 "parameters": {
                     "type": "object",
                     "properties": {

@@ -53,6 +53,12 @@ impl Default for WorkspaceConfig {
                 "rm -r /".to_string(),
                 "dd if=".to_string(),
                 "mkfs".to_string(),
+                "remove-item -recurse -force".to_string(),
+                "rd /s /q".to_string(),
+                "rmdir /s /q".to_string(),
+                "del /f /s /q".to_string(),
+                "format c:".to_string(),
+                "diskpart".to_string(),
             ],
             confirm_commands: vec![
                 "mv", "cp", "pip", "npm", "brew", "chmod", "chown", "sudo", "curl", "wget", "rm",
@@ -444,34 +450,79 @@ pub fn default_model_for(kind: ProviderKind) -> &'static str {
     }
 }
 
-pub fn default_app_data_dir() -> PathBuf {
-    if let Some(home) = std::env::var_os("HOME") {
-        let home_path = PathBuf::from(home);
-        #[cfg(target_os = "macos")]
-        {
-            return home_path
-                .join("Library")
-                .join("Application Support")
-                .join("LocalAgent");
+fn home_dir_os() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(home));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(profile));
         }
-        #[cfg(not(target_os = "macos"))]
+        if let (Some(drive), Some(path)) =
+            (std::env::var_os("HOMEDRIVE"), std::env::var_os("HOMEPATH"))
         {
-            return home_path.join(".local").join("share").join("local-agent");
+            let mut combined = drive;
+            combined.push(path);
+            if !combined.is_empty() {
+                return Some(PathBuf::from(combined));
+            }
         }
     }
-    PathBuf::from(".local-agent")
+    None
+}
+
+pub fn default_app_data_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(dir) = std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("APPDATA").filter(|v| !v.is_empty()))
+        {
+            return PathBuf::from(dir).join("LocalAgent");
+        }
+        if let Some(home) = home_dir_os() {
+            return home.join("AppData").join("Local").join("LocalAgent");
+        }
+        PathBuf::from(".local-agent")
+    }
+
+    #[cfg(not(windows))]
+    {
+        if let Some(home_path) = home_dir_os() {
+            #[cfg(target_os = "macos")]
+            {
+                return home_path
+                    .join("Library")
+                    .join("Application Support")
+                    .join("LocalAgent");
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                return home_path.join(".local").join("share").join("local-agent");
+            }
+        }
+        PathBuf::from(".local-agent")
+    }
 }
 
 pub fn expand_tilde(path: &Path) -> PathBuf {
     let raw = path.to_string_lossy();
-    if let Some(stripped) = raw.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(stripped);
-        }
-    } else if raw == "~"
-        && let Some(home) = std::env::var_os("HOME")
+    if raw == "~"
+        && let Some(home) = home_dir_os()
     {
-        return PathBuf::from(home);
+        return home;
+    }
+    if let Some(stripped) = raw.strip_prefix("~/")
+        && let Some(home) = home_dir_os()
+    {
+        return home.join(stripped);
+    }
+    #[cfg(windows)]
+    if let Some(stripped) = raw.strip_prefix("~\\")
+        && let Some(home) = home_dir_os()
+    {
+        return home.join(stripped);
     }
     path.to_path_buf()
 }
@@ -629,5 +680,33 @@ mod tests {
         huge_cap.workspace.max_file_bytes = Some(999_999);
         let clamped = EffectiveLimits::resolve(&huge_cap, &low);
         assert_eq!(clamped.max_file_bytes, low.max_file_bytes);
+    }
+
+    #[test]
+    fn platform_app_data_dir_and_tilde_expansion() {
+        let data_dir = default_app_data_dir();
+        assert!(!data_dir.as_os_str().is_empty());
+
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                data_dir.file_name().and_then(|s| s.to_str()),
+                Some("LocalAgent")
+            );
+            let expanded_slash = expand_tilde(Path::new("~/Documents/demo"));
+            let expanded_backslash = expand_tilde(Path::new(r"~\Documents\demo"));
+            assert!(!expanded_slash.to_string_lossy().starts_with('~'));
+            assert!(!expanded_backslash.to_string_lossy().starts_with('~'));
+            assert_eq!(expanded_slash.file_name().and_then(|s| s.to_str()), Some("demo"));
+            assert_eq!(expanded_backslash.file_name().and_then(|s| s.to_str()), Some("demo"));
+        }
+
+        #[cfg(not(windows))]
+        {
+            let expanded = expand_tilde(Path::new("~/demo"));
+            if std::env::var_os("HOME").is_some() {
+                assert!(!expanded.to_string_lossy().starts_with('~'));
+            }
+        }
     }
 }

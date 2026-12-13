@@ -144,18 +144,18 @@ pub fn send_desktop_notification(title: &str, message: &str) {
         return;
     }
 
-    if let Ok(mut child) = Command::new("terminal-notifier")
-        .args(["-title", clean_title, "-message", clean_msg])
-        .spawn()
-    {
-        std::thread::spawn(move || {
-            let _ = child.wait();
-        });
-        return;
-    }
-
     #[cfg(target_os = "macos")]
     {
+        if let Ok(mut child) = Command::new("terminal-notifier")
+            .args(["-title", clean_title, "-message", clean_msg])
+            .spawn()
+        {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            return;
+        }
+
         let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
         let script = format!(
             "display notification \"{}\" with title \"{}\"",
@@ -163,6 +163,57 @@ pub fn send_desktop_notification(title: &str, message: &str) {
             esc(clean_title)
         );
         if let Ok(mut child) = Command::new("osascript").args(["-e", &script]).spawn() {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const TOAST_SCRIPT: &str = r#"
+try {
+    [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+    [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
+    $t = [System.Security.SecurityElement]::Escape($env:LOCAL_AGENT_NOTIFY_TITLE)
+    $m = [System.Security.SecurityElement]::Escape($env:LOCAL_AGENT_NOTIFY_MESSAGE)
+    $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
+    $xml.LoadXml("<toast><visual><binding template='ToastText02'><text id='1'>$t</text><text id='2'>$m</text></binding></visual></toast>")
+    $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
+    $appId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+    [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast)
+} catch {}
+"#;
+        if let Ok(mut child) = Command::new("powershell.exe")
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                TOAST_SCRIPT,
+            ])
+            .env("LOCAL_AGENT_NOTIFY_TITLE", clean_title)
+            .env("LOCAL_AGENT_NOTIFY_MESSAGE", clean_msg)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+        {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(mut child) = Command::new("notify-send")
+            .args([clean_title, clean_msg])
+            .spawn()
+        {
             std::thread::spawn(move || {
                 let _ = child.wait();
             });

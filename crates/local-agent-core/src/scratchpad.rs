@@ -66,10 +66,14 @@ impl ScratchpadManager {
         if filepath.file_name().and_then(|s| s.to_str()) == Some(SCRATCHPAD_NAME) {
             return;
         }
-        let resolved = std::fs::canonicalize(filepath).unwrap_or_else(|_| filepath.to_path_buf());
+        let resolved = std::fs::canonicalize(filepath)
+            .map(crate::tools::guard::strip_windows_verbatim)
+            .unwrap_or_else(|_| filepath.to_path_buf());
         let mut display = resolved.to_string_lossy().to_string();
         for root in &self.workspace_roots {
-            let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+            let canon_root = std::fs::canonicalize(root)
+                .map(crate::tools::guard::strip_windows_verbatim)
+                .unwrap_or_else(|_| root.clone());
             if let Ok(rel) = resolved.strip_prefix(&canon_root) {
                 display = rel.to_string_lossy().to_string();
                 break;

@@ -407,10 +407,20 @@ impl RunTaskContext {
             .map(|r| format!("- {}", r.to_string_lossy()))
             .collect::<Vec<_>>()
             .join("\n");
-        let base = self.base_system_prompt.replace(
-            "{workspace_roots_list}",
-            if roots_block.is_empty() { "- ." } else { &roots_block },
-        );
+        #[cfg(windows)]
+        let os_platform = "Windows (PowerShell)";
+        #[cfg(target_os = "macos")]
+        let os_platform = "macOS";
+        #[cfg(all(not(windows), not(target_os = "macos")))]
+        let os_platform = "Linux";
+
+        let base = self
+            .base_system_prompt
+            .replace("{os_platform}", os_platform)
+            .replace(
+                "{workspace_roots_list}",
+                if roots_block.is_empty() { "- ." } else { &roots_block },
+            );
         let pad = self
             .scratchpad
             .lock()

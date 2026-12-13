@@ -12,6 +12,34 @@ pub enum GuardError {
     InvalidTraversal(String),
 }
 
+/// Strip Windows extended-length verbatim path prefixes (`\\?\C:\...` -> `C:\...`,
+/// `\\?\UNC\server\share` -> `\\server\share`) returned by `std::fs::canonicalize()`.
+#[cfg(windows)]
+pub fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path;
+    };
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        let bytes = stripped.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
+#[cfg(not(windows))]
+pub fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    path
+}
+
+fn canonicalize_clean(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path).map(strip_windows_verbatim)
+}
+
 /// Canonicalize an existing path, or canonicalize its nearest existing ancestor and append
 /// remaining normalized components (explicitly rejecting `..` segments in non-existent tails).
 pub fn resolve_canonical(raw_path: &Path, default_base: Option<&Path>) -> Result<PathBuf, GuardError> {
@@ -26,7 +54,7 @@ pub fn resolve_canonical(raw_path: &Path, default_base: Option<&Path>) -> Result
             .join(expanded)
     };
 
-    if let Ok(canon) = std::fs::canonicalize(&candidate) {
+    if let Ok(canon) = canonicalize_clean(&candidate) {
         return Ok(canon);
     }
 
@@ -49,14 +77,15 @@ pub fn resolve_canonical(raw_path: &Path, default_base: Option<&Path>) -> Result
         if matches!(comp, Component::ParentDir) {
             // Normalize lexical components only if canonicalizing the existing prefix resolves cleanly.
             let normalized = lexical_normalize(&candidate);
-            if let Ok(canon) = std::fs::canonicalize(&normalized) {
+            if let Ok(canon) = canonicalize_clean(&normalized) {
                 return Ok(canon);
             }
             return resolve_canonical(&normalized, None);
         }
     }
 
-    let mut base = std::fs::canonicalize(existing).unwrap_or_else(|_| lexical_normalize(existing));
+    let mut base = canonicalize_clean(existing)
+        .unwrap_or_else(|_| strip_windows_verbatim(lexical_normalize(existing)));
     for seg in tail.into_iter().rev() {
         if seg == ".." {
             return Err(GuardError::InvalidTraversal(
@@ -65,7 +94,7 @@ pub fn resolve_canonical(raw_path: &Path, default_base: Option<&Path>) -> Result
         }
         base.push(seg);
     }
-    Ok(base)
+    Ok(strip_windows_verbatim(base))
 }
 
 fn lexical_normalize(path: &Path) -> PathBuf {
@@ -87,9 +116,34 @@ pub fn canonical_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
         .iter()
         .map(|r| {
             let expanded = expand_tilde(r);
-            std::fs::canonicalize(&expanded).unwrap_or_else(|_| lexical_normalize(&expanded))
+            canonicalize_clean(&expanded)
+                .or_else(|_| resolve_canonical(&expanded, None).map_err(|_| std::io::Error::other("guard")))
+                .unwrap_or_else(|_| strip_windows_verbatim(lexical_normalize(&expanded)))
         })
         .collect()
+}
+
+fn path_is_within(target: &Path, root: &Path) -> bool {
+    if target == root || target.starts_with(root) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let target_comps: Vec<String> = target
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect();
+        let root_comps: Vec<String> = root
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect();
+        if target_comps.len() >= root_comps.len()
+            && target_comps[..root_comps.len()] == root_comps[..]
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Check if `raw_path` resolves inside any allowed root (component-wise `Path::starts_with`,
@@ -103,7 +157,7 @@ pub fn guard_path(raw_path: &str, roots: &[PathBuf]) -> Result<PathBuf, GuardErr
     let target = resolve_canonical(Path::new(raw_path), default_base)?;
 
     for root in &canon_roots {
-        if target == *root || target.starts_with(root) {
+        if path_is_within(&target, root) {
             return Ok(target);
         }
     }
@@ -150,6 +204,24 @@ mod tests {
             let link = allowed.join("escape_link.txt");
             std::os::unix::fs::symlink(&secret, &link).unwrap();
             assert!(!is_path_allowed(&link.to_string_lossy(), &roots));
+        }
+
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                strip_windows_verbatim(PathBuf::from(r"\\?\C:\Users\demo\project")),
+                PathBuf::from(r"C:\Users\demo\project")
+            );
+            assert_eq!(
+                strip_windows_verbatim(PathBuf::from(r"\\?\UNC\server\share\file.txt")),
+                PathBuf::from(r"\\server\share\file.txt")
+            );
+            let guarded = guard_path("hello.txt", &roots).unwrap();
+            assert!(
+                !guarded.to_string_lossy().starts_with(r"\\?\"),
+                "guard_path must strip Windows verbatim prefix: {}",
+                guarded.display()
+            );
         }
     }
 }
