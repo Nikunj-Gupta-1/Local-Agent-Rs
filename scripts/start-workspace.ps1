@@ -39,12 +39,12 @@ if (Test-Path $PidFile) {
     Remove-Item $PidFile -Force -ErrorAction SilentlyContinue
 }
 
-$ReleaseExe = Join-Path $RepoRoot "target\release\local-agent-daemon.exe"
-$DebugExe = Join-Path $RepoRoot "target\debug\local-agent-daemon.exe"
+$ReleaseExe = Join-Path $RepoRoot "target\release\local-agent-service.exe"
+$DebugExe = Join-Path $RepoRoot "target\debug\local-agent-service.exe"
 $DaemonExe = if (Test-Path $ReleaseExe) { $ReleaseExe } elseif (Test-Path $DebugExe) { $DebugExe } else { $null }
 
 if (-not $DaemonExe) {
-    throw "local-agent-daemon.exe not found. Run 'cargo build --release --workspace' first."
+    throw "local-agent-service.exe not found. Run 'cargo build --release --workspace' first."
 }
 
 $WebDist = Join-Path $RepoRoot "web\dist"

@@ -18,11 +18,11 @@ $PidFile = Join-Path $DataDir "daemon.pid"
 
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 
-$ReleaseExe = Join-Path $RepoRoot "target\release\local-agent-daemon.exe"
-$DebugExe = Join-Path $RepoRoot "target\debug\local-agent-daemon.exe"
+$ReleaseExe = Join-Path $RepoRoot "target\release\local-agent-service.exe"
+$DebugExe = Join-Path $RepoRoot "target\debug\local-agent-service.exe"
 $DaemonExe = if (Test-Path $ReleaseExe) { $ReleaseExe } elseif (Test-Path $DebugExe) { $DebugExe } else { $null }
 if (-not $DaemonExe) {
-    throw "local-agent-daemon.exe not found. Run 'cargo build --release --workspace' first."
+    throw "local-agent-service.exe not found. Run 'cargo build --release --workspace' first."
 }
 
 $WebDist = Join-Path $RepoRoot "web\dist"
@@ -31,8 +31,10 @@ $ArgString = "--serve --bind $Bind --port $Port --web-dir `"$WebDist`" --pid-fil
 $action = New-ScheduledTaskAction -Execute $DaemonExe -Argument $ArgString -WorkingDirectory $RepoRoot
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 $settings = New-ScheduledTaskSettingsSet `
+    -Hidden `
     -AllowStartIfOnBatteries `
     -DontStopIfGoingOnBatteries `
+    -StartWhenAvailable `
     -ExecutionTimeLimit ([TimeSpan]::Zero) `
     -RestartCount 3 `
     -RestartInterval (New-TimeSpan -Minutes 1) `

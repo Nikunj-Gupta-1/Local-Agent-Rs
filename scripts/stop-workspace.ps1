@@ -47,10 +47,10 @@ if ($pidNum) {
     Start-Sleep -Milliseconds 400
     Write-Host "Local-Agent-Rs Workspace Server stopped cleanly." -ForegroundColor Green
 } else {
-    $procs = Get-Process -Name "local-agent-daemon" -ErrorAction SilentlyContinue
+    $procs = Get-Process -Name "local-agent-service", "local-agent-daemon" -ErrorAction SilentlyContinue
     if ($procs) {
         $procs | Stop-Process -Force
-        Write-Host "Stopped $($procs.Count) local-agent-daemon process(es)." -ForegroundColor Green
+        Write-Host "Stopped $($procs.Count) Local-Agent-Rs server process(es)." -ForegroundColor Green
     } else {
         Write-Host "Local-Agent-Rs Workspace Server is not currently running." -ForegroundColor Yellow
     }
