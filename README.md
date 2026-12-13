@@ -44,6 +44,35 @@ scripts/                  # Windows 11 service/firewall scripts (.ps1/.cmd) & ma
 
 ---
 
+## Prerequisites
+
+Before building or running `Local-Agent-Rs`, install:
+
+- **Git**
+- **Rust `1.85+`** (required for `edition = "2024"`, tested on `1.100.1`):
+  - Windows / Linux: [rustup.rs](https://rustup.rs) (`rustup update stable`)
+  - macOS: `brew install rust` (or `rustup`)
+- **Windows C++ Build Tools *(Windows only)*:** [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the **Desktop development with C++** workload (required on Windows to compile bundled SQLite and native Rust crates)
+- **Node.js `20+` LTS & `npm`** (tested on Node `26.x` LTS — required to build the Web GUI in `web/`)
+- **At least one AI provider:** local **Magnitude**, **LM Studio**, or **Ollama**, or an API key for **OpenRouter** or **Google Gemini**
+- **Tailscale *(optional)*:** only required if you want remote desktop/phone access across devices (`tailscale.com`)
+
+---
+
+## Quick Start (Clone & First-Time Setup)
+
+```bash
+git clone https://github.com/Nikunj-Gupta-1/Local-Agent-Rs.git
+cd Local-Agent-Rs
+```
+
+1. Follow the **Windows 11**, **macOS**, or **Linux** build & launch steps below.
+2. Open `http://127.0.0.1:7860` on the host machine (localhost is auto-authenticated by default).
+3. Click **Settings** (gear icon), choose a provider, enter your server URL or API key, and click **Test & Fetch Models**.
+4. Pick your project folder from the sidebar (**Switch Workspace Folder**), then start chatting or inspect files.
+
+---
+
 ## Windows 11 Host Deployment (Persistent Remote Workspace)
 
 ### Build
@@ -106,6 +135,39 @@ On macOS, `Local-Agent-Rs` runs strictly in the **foreground inside Terminal** �
 ```
 
 Or double-click `scripts/macos/Local-Agent.command` in Finder. To use models running on a remote Windows host over Tailscale, configure the **Magnitude** (`http://<tailscale-ip>:10100/inference/v1`), **LM Studio** (`http://<tailscale-ip>:1234/v1`), or **Ollama** (`http://<tailscale-ip>:11434`) URL inside **Settings**.
+
+---
+
+## Linux Quick Start
+
+```bash
+cd web && npm ci && npm run build
+cd ..
+cargo build --release --workspace
+./target/release/local-agent-daemon --serve --web-dir web/dist
+```
+
+---
+
+## Configuration, Data Paths & Environment Variables
+
+No manual config file setup is required — `config.toml`, SQLite databases (`memory.db`, `sessions.db`), and session logs are created automatically on first run:
+
+- **Windows:** `%LOCALAPPDATA%\LocalAgent\`
+- **macOS:** `~/Library/Application Support/LocalAgent/`
+- **Linux:** `~/.local/share/local-agent/`
+
+### Environment Variables
+
+| Variable | Purpose |
+|---|---|
+| `OPENROUTER_API_KEY` | Fallback API key for OpenRouter |
+| `GEMINI_API_KEY` | Fallback API key for Google Gemini |
+| `OPENAI_API_KEY` | Fallback API key for OpenAI-Compatible endpoints |
+| `MAGNITUDE_API_KEY` | Optional Bearer key for Magnitude servers |
+| `LOCAL_AGENT_CONFIG` | Custom path to `config.toml` |
+| `LOCAL_AGENT_TOKEN` | Explicit remote access token for `--serve` mode |
+| `LOCAL_AGENT_WEB_DIR` | Custom path to built `web/dist` static assets |
 
 ---
 
