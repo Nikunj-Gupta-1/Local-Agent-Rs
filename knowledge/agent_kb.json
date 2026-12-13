@@ -1,0 +1,37 @@
+[
+  {
+    "id": "kb-arch-001",
+    "category": "architecture",
+    "content": "Local-Agent-Rs uses a pure-Rust multi-agent engine (local-agent-core): PromptClassifier routes DIRECT vs PLAN, PlannerAgent decomposes complex tasks into a dependency DAG (depends_on) and dynamically replans on failure, ExecutorAgent runs a unified tool-calling loop with grounded evidence, and CriticAgent verifies completion with read-only tools."
+  },
+  {
+    "id": "kb-safety-002",
+    "category": "architecture",
+    "content": "Workspace safety controls: WorkspaceGuard canonicalizes paths and confines list_dir, find_similar_files, search_in_files, read_file, read_file_lines, stat_file, write_file, and edit_file_lines strictly within configured workspace roots and output_dir. run_command executes in workspace_roots[0], blocks dangerous patterns (rm -rf, mkfs, dd if=), enforces command timeout, and kills child processes immediately on cancellation."
+  },
+  {
+    "id": "kb-hitl-003",
+    "category": "architecture",
+    "content": "Human-in-the-Loop (HITL) safety policies: Safe mode auto-runs reads and pauses with visual diff previews on write_file, edit_file_lines, run_command, and plan approval; Auto mode runs autonomously except ask_user and blocked commands; Strict mode confirms every tool call."
+  },
+  {
+    "id": "kb-rag-004",
+    "category": "architecture",
+    "content": "Local Long-Term Memory RAG stores discoveries, architecture notes, and solution summaries in SQLite using FTS5 BM25 ranking fused with packed f32 binary-vector cosine similarity from Ollama nomic-embed-text (with a 300s offline circuit breaker and 128-dim CRC32 character-trigram fallback)."
+  },
+  {
+    "id": "kb-providers-005",
+    "category": "architecture",
+    "content": "Unified async LlmProvider supports five backends with strict streaming UTF-8 decoding: Magnitude (/inference/v1 on port 10100 with bare-IP normalization and automatic 503 overload / 500 prefix-cache retry), OpenRouter (https://openrouter.ai/api/v1 with attribution headers), any OpenAI-compatible /v1 API (LM Studio, vLLM, Groq), Local Ollama (/api/chat, /api/tags), and Google Gemini (:streamGenerateContent?alt=sse)."
+  },
+  {
+    "id": "kb-context-006",
+    "category": "architecture",
+    "content": "Selectable Context Window Modes offer Low (16k), Normal (64k), and High (128k+) profiles controlling file/line/dir/command caps, memory and scratchpad budgets, 4-pass atomic-turn eviction, and clamped max_tokens."
+  },
+  {
+    "id": "kb-workflow-007",
+    "category": "discovery",
+    "content": "Best practice for code exploration and editing: use search_in_files to locate symbols, stat_file and read_file_lines for large files, edit_file_lines for targeted edits, and update_scratchpad to preserve verified facts across subtasks."
+  }
+]

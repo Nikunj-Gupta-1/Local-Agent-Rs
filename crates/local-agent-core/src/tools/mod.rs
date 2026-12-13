@@ -1,0 +1,490 @@
+pub mod editing;
+pub mod files;
+pub mod guard;
+pub mod memory;
+pub mod notify;
+pub mod shell;
+pub mod writer;
+
+use crate::types::ToolCall;
+use serde_json::{json, Value};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolSubset {
+    All,
+    PlannerReadOnly,
+    CriticReadOnly,
+}
+
+pub const PLANNER_TOOL_NAMES: &[&str] = &[
+    "list_dir",
+    "find_similar_files",
+    "search_in_files",
+    "stat_file",
+    "read_file",
+    "recall_memory",
+    "ask_user",
+];
+
+pub const CRITIC_TOOL_NAMES: &[&str] = &[
+    "stat_file",
+    "read_file",
+    "read_file_lines",
+    "list_dir",
+    "search_in_files",
+];
+
+pub const MUTATING_TOOL_NAMES: &[&str] = &["run_command", "write_file", "edit_file_lines"];
+
+pub fn is_mutating_tool(name: &str) -> bool {
+    MUTATING_TOOL_NAMES.contains(&name)
+}
+
+/// Single source of truth for all 13 tool JSON schemas exposed to LLMs.
+pub fn tools_schema(subset: ToolSubset) -> Vec<Value> {
+    let all = vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "list_dir",
+                "description": "List files and folders inside an allowed directory.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Directory path to list (relative to workspace root or absolute)"}
+                    },
+                    "required": ["path"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "find_similar_files",
+                "description": "Search for files whose filename contains keywords from the query (respects .gitignore).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Keywords to match against filenames"},
+                        "root": {"type": "string", "description": "Directory to search inside"}
+                    },
+                    "required": ["query", "root"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "search_in_files",
+                "description": "Search text or regex patterns inside workspace files (ripgrep-style, respects .gitignore). Returns matching file paths, line numbers, and snippets.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Literal text or regex pattern to search for"},
+                        "root": {"type": "string", "description": "Directory to search inside (defaults to workspace root)"},
+                        "file_glob": {"type": "string", "description": "Optional filename glob filter, e.g. '*.rs' or '*.py'"}
+                    },
+                    "required": ["query"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read full text content of a small file (<20KB).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "File path to read"}
+                    },
+                    "required": ["path"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "read_file_lines",
+                "description": "Read an inclusive 1-indexed line range from a file. Context-efficient for larger files.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "File path to read"},
+                        "start_line": {"type": "integer", "description": "First line to read (1-indexed)"},
+                        "end_line": {"type": "integer", "description": "Last line to read (inclusive)"}
+                    },
+                    "required": ["path", "start_line", "end_line"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "stat_file",
+                "description": "Get file metadata (size, modified date, total lines) without reading content.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "File or directory path"}
+                    },
+                    "required": ["path"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "run_command",
+                "description": "Run a shell command inside the active workspace directory and return stdout, stderr, and exit code.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "cmd": {"type": "string", "description": "Shell command to execute"}
+                    },
+                    "required": ["cmd"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "description": "Create or overwrite a file inside the allowed workspace or output directory (subdirectories created automatically).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "File path relative to workspace root (or filename)"},
+                        "content": {"type": "string", "description": "Full text content to write"},
+                        "append": {"type": "boolean", "description": "Append instead of overwrite"}
+                    },
+                    "required": ["path", "content"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "edit_file_lines",
+                "description": "Edit an existing UTF-8 text file by replacing an inclusive 1-indexed line range. Creates a backup before writing.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "File path"},
+                        "start_line": {"type": "integer", "description": "1-indexed starting line"},
+                        "end_line": {"type": "integer", "description": "1-indexed ending line"},
+                        "new_text": {"type": "string", "description": "Replacement text"}
+                    },
+                    "required": ["path", "start_line", "end_line", "new_text"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "alert_user",
+                "description": "Send a native macOS notification to the user for status updates or attention.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "title": {"type": "string", "description": "Notification title"},
+                        "message": {"type": "string", "description": "Notification message"}
+                    },
+                    "required": ["title", "message"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "ask_user",
+                "description": "Ask the user a clarification question before continuing.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "question": {"type": "string", "description": "Clarification question"}
+                    },
+                    "required": ["question"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "update_scratchpad",
+                "description": "Save critical insights, decisions, variable names, and notes/reminders to your scratchpad.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "key_discoveries": {"type": "string", "description": "New facts, constraints, or architecture details"},
+                        "notes": {"type": "string", "description": "Important reminders or next steps"}
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "recall_memory",
+                "description": "Search long-term project memory for past architectural decisions, bug fixes, or conventions.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Search query or concept to recall"}
+                    },
+                    "required": ["query"]
+                }
+            }
+        }),
+    ];
+
+    match subset {
+        ToolSubset::All => all,
+        ToolSubset::PlannerReadOnly => all
+            .into_iter()
+            .filter(|t| {
+                t["function"]["name"]
+                    .as_str()
+                    .map(|n| PLANNER_TOOL_NAMES.contains(&n))
+                    .unwrap_or(false)
+            })
+            .collect(),
+        ToolSubset::CriticReadOnly => all
+            .into_iter()
+            .filter(|t| {
+                t["function"]["name"]
+                    .as_str()
+                    .map(|n| CRITIC_TOOL_NAMES.contains(&n))
+                    .unwrap_or(false)
+            })
+            .collect(),
+    }
+}
+
+/// Defensively parse a `ToolCall`'s JSON arguments, repairing trailing commas or markdown fences
+/// commonly emitted by small quantized models (e.g. 1.7B Q4).
+pub fn parse_tool_call_args(tc: &ToolCall) -> Value {
+    let raw = tc.function.arguments.trim();
+    if raw.is_empty() {
+        return json!({});
+    }
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw) {
+        return Value::Object(map);
+    }
+    // Strip markdown code fences if present
+    let cleaned = raw
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(cleaned) {
+        return Value::Object(map);
+    }
+    // Attempt simple trailing-comma repair
+    let repaired = cleaned.replace(",}", "}").replace(",]", "]");
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&repaired) {
+        return Value::Object(map);
+    }
+    json!({})
+}
+
+/// Lenient string extractor (handles missing keys and converts primitives safely).
+pub fn arg_str(args: &Value, keys: &[&str]) -> String {
+    for &k in keys {
+        if let Some(v) = args.get(k) {
+            if let Some(s) = v.as_str() {
+                return s.to_string();
+            }
+            if !v.is_null() {
+                return v.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+/// Lenient usize extractor accepting integers, floats, or stringified integers (`"15"` -> `15`).
+pub fn arg_usize(args: &Value, key: &str, default: usize) -> usize {
+    match args.get(key) {
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .map(|v| v as usize)
+            .or_else(|| n.as_f64().filter(|&f| f >= 0.0).map(|f| f as usize))
+            .unwrap_or(default),
+        Some(Value::String(s)) => s.trim().parse::<usize>().unwrap_or(default),
+        _ => default,
+    }
+}
+
+/// Lenient bool extractor accepting booleans or `"true"` / `"false"` / `"1"` strings.
+pub fn arg_bool(args: &Value, key: &str, default: bool) -> bool {
+    match args.get(key) {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => true,
+            "false" | "0" | "no" => false,
+            _ => default,
+        },
+        Some(Value::Number(n)) => n.as_u64().map(|v| v != 0).unwrap_or(default),
+        _ => default,
+    }
+}
+
+/// Extract a compact grounded evidence line so downstream subtasks preserve verified facts.
+pub fn summarize_tool_result(name: &str, result: &Value) -> String {
+    let ok = result.get("ok").and_then(Value::as_bool).unwrap_or(true);
+    if !ok {
+        let err = result
+            .get("error")
+            .or_else(|| result.get("reason"))
+            .and_then(Value::as_str)
+            .unwrap_or("failed");
+        return format!("{name} -> ERROR: {err}");
+    }
+    match name {
+        "list_dir" => {
+            let entries = result.get("entries").and_then(Value::as_array);
+            let count = entries.map(|e| e.len()).unwrap_or(0);
+            let names: Vec<&str> = entries
+                .into_iter()
+                .flatten()
+                .take(15)
+                .filter_map(|e| e.get("name").and_then(Value::as_str))
+                .collect();
+            format!(
+                "list_dir({}) -> {count} items: {}",
+                result.get("path").and_then(Value::as_str).unwrap_or(""),
+                names.join(", ")
+            )
+        }
+        "find_similar_files" => {
+            let paths: Vec<&str> = result
+                .get("matches")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .take(8)
+                .filter_map(|m| m.get("path").and_then(Value::as_str))
+                .collect();
+            format!(
+                "find_similar_files({}) -> {}",
+                result.get("query").and_then(Value::as_str).unwrap_or(""),
+                paths.join(", ")
+            )
+        }
+        "search_in_files" => {
+            let count = result.get("count").and_then(Value::as_u64).unwrap_or(0);
+            let hits: Vec<String> = result
+                .get("matches")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .take(5)
+                .map(|m| {
+                    format!(
+                        "{}:{}",
+                        m.get("path").and_then(Value::as_str).unwrap_or(""),
+                        m.get("line").and_then(Value::as_u64).unwrap_or(0)
+                    )
+                })
+                .collect();
+            format!(
+                "search_in_files({}) -> {count} hits: {}",
+                result.get("query").and_then(Value::as_str).unwrap_or(""),
+                hits.join(", ")
+            )
+        }
+        "stat_file" => format!(
+            "stat_file({}) -> {}B, {} lines",
+            result.get("path").and_then(Value::as_str).unwrap_or(""),
+            result.get("size_bytes").and_then(Value::as_u64).unwrap_or(0),
+            result
+                .get("total_lines")
+                .and_then(Value::as_u64)
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "?".into())
+        ),
+        "read_file" | "read_file_lines" => {
+            let content: String = result
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .replace('\n', "\\n")
+                .chars()
+                .take(350)
+                .collect();
+            format!(
+                "{name}({}) -> {content}",
+                result.get("path").and_then(Value::as_str).unwrap_or("")
+            )
+        }
+        "write_file" => format!(
+            "write_file -> {} ({}B)",
+            result.get("path").and_then(Value::as_str).unwrap_or(""),
+            result.get("bytes_written").and_then(Value::as_u64).unwrap_or(0)
+        ),
+        "edit_file_lines" => format!(
+            "edit_file_lines({}) -> lines {}-{}",
+            result.get("path").and_then(Value::as_str).unwrap_or(""),
+            result.get("start_line").and_then(Value::as_u64).unwrap_or(0),
+            result.get("end_line").and_then(Value::as_u64).unwrap_or(0)
+        ),
+        "run_command" => {
+            let code = result.get("exit_code").and_then(Value::as_i64).unwrap_or(-1);
+            let out: String = result
+                .get("stdout")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| result.get("stderr").and_then(Value::as_str))
+                .unwrap_or("")
+                .trim()
+                .replace('\n', " ")
+                .chars()
+                .take(250)
+                .collect();
+            format!(
+                "run_command(`{}`) -> exit={code} {out}",
+                result.get("cmd").and_then(Value::as_str).unwrap_or("")
+            )
+        }
+        "ask_user" => format!(
+            "ask_user -> user answered: {}",
+            result.get("user_answer").and_then(Value::as_str).unwrap_or("")
+        ),
+        "recall_memory" => format!(
+            "recall_memory -> {} matches",
+            result.get("count").and_then(Value::as_u64).unwrap_or(0)
+        ),
+        _ => format!("{name} -> ok=true"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resilient_arg_coercion_handles_small_model_quirks() {
+        let tc = ToolCall::function(
+            "tc_1",
+            "read_file_lines",
+            "```json\n{\"path\": \"a.rs\", \"start_line\": \"5\", \"end_line\": 20, \"append\": \"true\",}\n```",
+        );
+        let args = parse_tool_call_args(&tc);
+        assert_eq!(arg_str(&args, &["path"]), "a.rs");
+        assert_eq!(arg_usize(&args, "start_line", 1), 5);
+        assert_eq!(arg_usize(&args, "end_line", 1), 20);
+        assert!(arg_bool(&args, "append", false));
+    }
+
+    #[test]
+    fn tool_subsets_filter_properly() {
+        let all = tools_schema(ToolSubset::All);
+        let planner = tools_schema(ToolSubset::PlannerReadOnly);
+        let critic = tools_schema(ToolSubset::CriticReadOnly);
+        assert_eq!(all.len(), 13);
+        assert_eq!(planner.len(), PLANNER_TOOL_NAMES.len());
+        assert_eq!(critic.len(), CRITIC_TOOL_NAMES.len());
+    }
+}

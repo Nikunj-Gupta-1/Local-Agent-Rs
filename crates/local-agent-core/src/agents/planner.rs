@@ -1,0 +1,485 @@
+use crate::context::{compute_safe_max_tokens, fit_messages_to_budget};
+use crate::providers::{ChatRequest, LlmProvider};
+use crate::tools::{parse_tool_call_args, tools_schema, ToolSubset};
+use crate::types::{AgentEvent, ChatMessage, ProviderChunk, Subtask, SubtaskStatus, ToolCall};
+use futures_util::StreamExt;
+use regex::Regex;
+use serde_json::Value;
+use std::collections::HashSet;
+use std::future::Future;
+use std::sync::LazyLock;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+static THINK_BLOCK_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)<think>.*?</think>").expect("valid think regex"));
+
+const PLANNER_SYSTEM_PROMPT: &str = "\
+You are the PlannerAgent in a multi-agent engineering system (working alongside ExecutorAgent and CriticAgent).
+Your job is to inspect the request, check for missing critical requirements or workspace constraints, and decompose work into an accurate dependency DAG.
+
+Guidelines:
+- You have read-only discovery tools (list_dir, find_similar_files, search_in_files, stat_file, read_file, recall_memory) and ask_user.
+- Only call tools if the workspace snapshot or request lacks critical details needed to plan accurately; otherwise output the JSON plan directly.
+- If the request is genuinely missing mandatory choices (e.g., ambiguous target file, unknown format when explicitly unspecified), call ask_user BEFORE locking in the plan.
+- Break complex requests into 1–{max_subtasks} atomic, self-contained subtasks with explicit `depends_on` IDs.
+- Include exact verified file paths in subtask `scope` (never invent unverified paths).
+- Return ONLY a valid JSON object:
+{
+  \"complexity\": \"small|medium|large\",
+  \"reasoning\": \"one concise sentence explaining complexity and dependency structure\",
+  \"subtasks\": [
+    {\"id\": 1, \"title\": \"...\", \"scope\": \"...\", \"depends_on\": []},
+    {\"id\": 2, \"title\": \"...\", \"scope\": \"...\", \"depends_on\": [1]}
+  ]
+}";
+
+const REPLAN_PROMPT: &str = "\
+You are the PlannerAgent performing DYNAMIC REPLANNING because execution encountered feedback, a failure, or changed user requirements.
+
+Original Request:
+{request}
+
+Workspace Snapshot:
+{workspace_snapshot}
+
+Completed Subtasks (DO NOT repeat these):
+{completed_summary}
+
+Failed / Blocked Subtask or Trigger:
+{trigger_context}
+
+CriticAgent / User Feedback:
+{feedback}
+
+Recent Agent Collaboration Messages:
+{bus_log}
+
+Scratchpad State:
+{scratchpad_context}
+
+Revise ONLY the remaining/next subtasks needed to achieve the updated goal safely.
+Use new sequential IDs starting at {next_id}, setting `depends_on` only to remaining IDs (or `[]` if ready immediately).
+Return ONLY a valid JSON object:
+{
+  \"complexity\": \"small|medium|large\",
+  \"reasoning\": \"one sentence explaining how the plan adapted to the feedback/failure\",
+  \"subtasks\": [
+    {\"id\": {next_id}, \"title\": \"...\", \"scope\": \"...\", \"depends_on\": []}
+  ]
+}";
+
+#[derive(Debug, Clone)]
+pub struct PlanResult {
+    pub complexity: String,
+    pub reasoning: String,
+    pub subtasks: Vec<Subtask>,
+}
+
+/// Extract the outermost balanced `{ ... }` JSON object from raw model output,
+/// resilient to `<think>` traces, prose wrappers, and markdown code fences.
+pub fn extract_json_object(raw: &str) -> Option<Value> {
+    let stripped = THINK_BLOCK_RE.replace_all(raw, "");
+    let cleaned = stripped
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+
+    if let Ok(v) = serde_json::from_str::<Value>(cleaned)
+        && v.is_object()
+    {
+        return Some(v);
+    }
+
+    // Scan balanced braces outside string literals
+    let mut start_idx: Option<usize> = None;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escape = false;
+
+    for (idx, ch) in cleaned.char_indices() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if in_str {
+            if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => {
+                if depth == 0 {
+                    start_idx = Some(idx);
+                }
+                depth += 1;
+            }
+            '}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0
+                    && let Some(s) = start_idx
+                {
+                    let slice = &cleaned[s..=idx];
+                    if let Ok(v) = serde_json::from_str::<Value>(slice)
+                        && v.is_object()
+                    {
+                        return Some(v);
+                    }
+                    // Simple trailing-comma cleanup
+                    let repaired = slice.replace(",}", "}").replace(",]", "]");
+                    if let Ok(v) = serde_json::from_str::<Value>(&repaired)
+                        && v.is_object()
+                    {
+                        return Some(v);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+pub fn extract_json_plan(raw: &str) -> Option<PlanResult> {
+    let data = extract_json_object(raw)?;
+    let arr = data.get("subtasks")?.as_array()?;
+    if arr.is_empty() {
+        return None;
+    }
+
+    let mut subtasks = Vec::new();
+    let mut seen_ids = HashSet::new();
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let mut sid = obj
+            .get("id")
+            .and_then(|v| {
+                v.as_u64()
+                    .map(|n| n as usize)
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<usize>().ok()))
+            })
+            .unwrap_or(idx + 1);
+        while !seen_ids.insert(sid) {
+            sid += 1;
+        }
+        let title = obj
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| format!("Subtask {sid}"));
+        let scope = obj
+            .get("scope")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| title.clone());
+        let deps: Vec<usize> = obj
+            .get("depends_on")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|d| {
+                d.as_u64()
+                    .map(|n| n as usize)
+                    .or_else(|| d.as_str().and_then(|s| s.trim().parse::<usize>().ok()))
+            })
+            .filter(|&d| d != sid)
+            .collect();
+
+        subtasks.push(Subtask {
+            id: sid,
+            title,
+            scope,
+            depends_on: deps,
+            status: SubtaskStatus::Pending,
+        });
+    }
+
+    if subtasks.is_empty() {
+        return None;
+    }
+
+    // Prune references to non-existent subtask IDs so malformed small-model DAGs never deadlock.
+    let valid_ids: HashSet<usize> = subtasks.iter().map(|s| s.id).collect();
+    for st in &mut subtasks {
+        st.depends_on.retain(|d| valid_ids.contains(d));
+    }
+
+    let complexity = data
+        .get("complexity")
+        .and_then(Value::as_str)
+        .unwrap_or("medium")
+        .to_string();
+    let reasoning = data
+        .get("reasoning")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    Some(PlanResult {
+        complexity,
+        reasoning,
+        subtasks,
+    })
+}
+
+pub struct PlannerAgent {
+    pub max_subtasks: usize,
+    pub max_discovery_turns: usize,
+}
+
+impl PlannerAgent {
+    pub fn new(max_subtasks: usize, max_discovery_turns: usize) -> Self {
+        Self {
+            max_subtasks,
+            max_discovery_turns,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn plan_stream<F, Fut>(
+        &self,
+        provider: &dyn LlmProvider,
+        user_request: &str,
+        workspace_snapshot: &str,
+        scratchpad_context: &str,
+        memory_context: &str,
+        enable_discovery_tools: bool,
+        context_window: usize,
+        event_tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+        mut run_tool: F,
+    ) -> Option<PlanResult>
+    where
+        F: FnMut(String, Value, ToolCall) -> Fut,
+        Fut: Future<Output = Value>,
+    {
+        let effective_max = if context_window <= 16_384 {
+            self.max_subtasks.min(6)
+        } else {
+            self.max_subtasks
+        };
+        let mut sys_msg = PLANNER_SYSTEM_PROMPT.replace("{max_subtasks}", &effective_max.to_string());
+        if context_window <= 16_384 {
+            sys_msg.push_str(&format!(
+                "\nContext constraint: Target model has a tight {context_window}-token window. \
+                 Keep each subtask small, focused on 1-2 files max, and avoid unnecessary subtasks."
+            ));
+        }
+
+        let mut user_parts = vec![
+            format!("User Request:\n{user_request}"),
+            format!("Top-Level Workspace Snapshot:\n{workspace_snapshot}"),
+            format!(
+                "Current Scratchpad Context:\n{}",
+                if scratchpad_context.trim().is_empty() {
+                    "(nothing done yet)"
+                } else {
+                    scratchpad_context
+                }
+            ),
+        ];
+        if !memory_context.trim().is_empty() {
+            user_parts.push(format!("Recalled Long-Term Memory:\n{memory_context}"));
+        }
+
+        let mut messages = vec![
+            ChatMessage::system(sys_msg),
+            ChatMessage::user(user_parts.join("\n\n")),
+        ];
+
+        let planner_tools = if enable_discovery_tools {
+            Some(tools_schema(ToolSubset::PlannerReadOnly))
+        } else {
+            None
+        };
+        let turns = if planner_tools.is_some() {
+            self.max_discovery_turns.max(1)
+        } else {
+            1
+        };
+
+        for turn in 0..turns {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            let turn_tools = if turn + 1 < turns {
+                planner_tools.clone()
+            } else {
+                None
+            };
+            let budget = fit_messages_to_budget(
+                &messages,
+                context_window,
+                turn_tools.as_deref(),
+                0.65,
+                0.48,
+                4,
+                500,
+            );
+            messages = budget.messages;
+            let max_tokens =
+                compute_safe_max_tokens(budget.estimated_tokens, context_window, Some(1_500), 256, 512);
+
+            let req = ChatRequest {
+                messages: messages.clone(),
+                tools: turn_tools,
+                temperature: 0.2,
+                enable_thinking: false,
+                max_tokens: Some(max_tokens),
+            };
+
+            let mut full_text = String::new();
+            let mut tool_calls: Vec<ToolCall> = Vec::new();
+            let mut stream = provider.chat_stream(req, cancel.clone());
+
+            while let Some(chunk) = stream.next().await {
+                match chunk {
+                    ProviderChunk::Token { content } => full_text.push_str(&content),
+                    ProviderChunk::ToolCall { tool_call } => tool_calls.push(tool_call),
+                    ProviderChunk::Done { content, .. } => {
+                        if full_text.is_empty() && !content.is_empty() {
+                            full_text = content;
+                        }
+                    }
+                    ProviderChunk::Error { error } => {
+                        let _ = event_tx.send(AgentEvent::Status {
+                            message: format!("PlannerAgent fallback: {error}"),
+                        });
+                        return None;
+                    }
+                    _ => {}
+                }
+            }
+
+            if !tool_calls.is_empty() && turn + 1 < turns {
+                messages.push(ChatMessage::assistant_with_tools(
+                    full_text.trim(),
+                    tool_calls.clone(),
+                ));
+                for tc in tool_calls {
+                    if cancel.is_cancelled() {
+                        return None;
+                    }
+                    let args = parse_tool_call_args(&tc);
+                    let name = tc.function.name.clone();
+                    let result = run_tool(name.clone(), args, tc.clone()).await;
+                    messages.push(ChatMessage::tool(tc.id, name, result.to_string()));
+                }
+                continue;
+            }
+
+            if let Some(plan) = extract_json_plan(&full_text) {
+                return Some(plan);
+            }
+        }
+
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn replan(
+        &self,
+        provider: &dyn LlmProvider,
+        user_request: &str,
+        workspace_snapshot: &str,
+        completed_subtasks: &[Subtask],
+        trigger_context: &str,
+        feedback: &str,
+        bus_log: &str,
+        scratchpad_context: &str,
+        next_id: usize,
+        cancel: &CancellationToken,
+    ) -> Option<PlanResult> {
+        let completed_summary = if completed_subtasks.is_empty() {
+            "(none yet)".to_string()
+        } else {
+            completed_subtasks
+                .iter()
+                .map(|st| format!("- [{}] {}", st.id, st.title))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let prompt = REPLAN_PROMPT
+            .replace("{request}", user_request)
+            .replace("{workspace_snapshot}", workspace_snapshot)
+            .replace("{completed_summary}", &completed_summary)
+            .replace("{trigger_context}", trigger_context)
+            .replace("{feedback}", feedback)
+            .replace(
+                "{bus_log}",
+                if bus_log.trim().is_empty() { "(none)" } else { bus_log },
+            )
+            .replace(
+                "{scratchpad_context}",
+                if scratchpad_context.trim().is_empty() {
+                    "(none)"
+                } else {
+                    scratchpad_context
+                },
+            )
+            .replace("{next_id}", &next_id.to_string());
+
+        let req = ChatRequest {
+            messages: vec![
+                ChatMessage::system(
+                    "You are PlannerAgent. Reply ONLY with the revised JSON plan.",
+                ),
+                ChatMessage::user(prompt),
+            ],
+            tools: None,
+            temperature: 0.2,
+            enable_thinking: false,
+            max_tokens: Some(1_500),
+        };
+
+        let mut full_text = String::new();
+        let mut stream = provider.chat_stream(req, cancel.clone());
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                ProviderChunk::Token { content } => full_text.push_str(&content),
+                ProviderChunk::Done { content, .. }
+                    if full_text.is_empty() && !content.is_empty() =>
+                {
+                    full_text = content;
+                }
+                _ => {}
+            }
+        }
+        extract_json_plan(&full_text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_plan_from_fenced_and_thought_wrapped_small_model_output() {
+        let raw = "<think>planning...</think>\nHere is the plan:\n```json\n{\
+            \"complexity\": \"medium\",\
+            \"reasoning\": \"Step 2 depends on 1\",\
+            \"subtasks\": [\
+                {\"id\": \"1\", \"title\": \"Inspect\", \"scope\": \"Read files\", \"depends_on\": [99, 1]},\
+                {\"id\": 2, \"title\": \"Write\", \"scope\": \"Create module\", \"depends_on\": [\"1\"],}\
+            ]\
+        }\n```";
+        let plan = extract_json_plan(raw).expect("valid plan");
+        assert_eq!(plan.complexity, "medium");
+        assert_eq!(plan.subtasks.len(), 2);
+        assert!(plan.subtasks[0].depends_on.is_empty(), "self/unknown deps pruned");
+        assert_eq!(plan.subtasks[1].depends_on, vec![1]);
+    }
+}

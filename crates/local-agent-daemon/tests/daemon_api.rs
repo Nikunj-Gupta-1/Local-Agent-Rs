@@ -1,0 +1,458 @@
+use async_stream::stream;
+use async_trait::async_trait;
+use futures_util::StreamExt;
+use local_agent_core::agents::engine::AgentEngine;
+use local_agent_core::config::AppConfig;
+use local_agent_core::providers::{ChatRequest, LlmProvider, ProviderStream};
+use local_agent_core::types::{
+    AgentEvent, ClassifierMode, ConnectionTestResult, ContextMode, HitlResponse, ProviderChunk,
+    ProviderKind, Role, SafetyMode, ToolCall,
+};
+use local_agent_daemon::auth::generate_token;
+use local_agent_daemon::{build_router, DaemonState};
+use reqwest::Client;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+
+struct ScriptedDaemonProvider;
+
+#[async_trait]
+impl LlmProvider for ScriptedDaemonProvider {
+    fn id(&self) -> ProviderKind {
+        ProviderKind::Magnitude
+    }
+    fn label(&self) -> &'static str {
+        "MockDaemon"
+    }
+    fn model(&self) -> &str {
+        "mock-daemon-model"
+    }
+    fn context_window(&self) -> usize {
+        65_536
+    }
+    fn endpoint_url(&self) -> Option<&str> {
+        None
+    }
+    async fn test_connection(&self, _cancel: CancellationToken) -> ConnectionTestResult {
+        ConnectionTestResult {
+            ok: true,
+            message: "ok".into(),
+            models: vec!["mock-daemon-model".into()],
+            normalized_url: None,
+        }
+    }
+
+    fn chat_stream(&self, req: ChatRequest, cancel: CancellationToken) -> ProviderStream<'_> {
+        let last_msg = req.messages.last().cloned();
+        let last_is_tool = last_msg.as_ref().is_some_and(|m| m.role == Role::Tool);
+        let prompt_txt = last_msg.map(|m| m.content).unwrap_or_default();
+
+        if prompt_txt.contains("SLOW_INTERRUPT_TEST") && !last_is_tool {
+            return Box::pin(stream! {
+                yield ProviderChunk::Token { content: "Starting slow work — ".into() };
+                cancel.cancelled().await;
+            });
+        }
+
+        if !last_is_tool {
+            let tc = ToolCall::function(
+                "call_write_1",
+                "write_file",
+                json!({
+                    "path": "notes/hello.txt",
+                    "content": "UTF-8 clean — ’ “” 🚀\n"
+                })
+                .to_string(),
+            );
+            return Box::pin(stream! {
+                yield ProviderChunk::ToolCall { tool_call: tc.clone() };
+                yield ProviderChunk::Done {
+                    content: String::new(),
+                    thinking: String::new(),
+                    tool_calls: vec![tc],
+                    finish_reason: Some("tool_calls".into()),
+                    ttft_ms: Some(12),
+                    tok_per_sec: Some(80.0),
+                    output_tokens_est: 18,
+                };
+            });
+        }
+
+        let reply = "Created `notes/hello.txt` — clean UTF-8 ’ “” 🚀!".to_string();
+        Box::pin(stream! {
+            yield ProviderChunk::Token { content: reply.clone() };
+            yield ProviderChunk::Done {
+                content: reply,
+                thinking: String::new(),
+                tool_calls: vec![],
+                finish_reason: Some("stop".into()),
+                ttft_ms: Some(10),
+                tok_per_sec: Some(90.0),
+                output_tokens_est: 16,
+            };
+        })
+    }
+}
+
+struct TestServer {
+    base_url: String,
+    token: String,
+    workspace: PathBuf,
+    _tempdir: tempfile::TempDir,
+}
+
+async fn spawn_test_daemon() -> TestServer {
+    let td = tempfile::tempdir().unwrap();
+    let ws = td.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("readme.md"), "# Hello Workspace\nLine 2\n").unwrap();
+
+    let mut cfg = AppConfig {
+        active_provider: ProviderKind::Magnitude,
+        safety_mode: SafetyMode::Safe,
+        context_mode: ContextMode::Normal,
+        ..Default::default()
+    };
+    cfg.agents.classifier_mode = ClassifierMode::DirectOnly;
+    cfg.agents.critic_enabled = false;
+    cfg.workspace.roots = vec![ws.clone()];
+    cfg.workspace.output_dir = td.path().join("output");
+    cfg.workspace.data_dir = td.path().join("data");
+    cfg.workspace.log_dir = td.path().join("logs");
+
+    let config_path = td.path().join("config.toml");
+    cfg.save_atomic(&config_path).unwrap();
+
+    let engine = Arc::new(
+        AgentEngine::new(
+            cfg,
+            Some(td.path().join("data/memory.db")),
+            Some(td.path().join("data/sessions.db")),
+            true,
+        )
+        .unwrap(),
+    );
+    engine.set_provider_override(Some(Arc::new(ScriptedDaemonProvider)));
+
+    let token = generate_token();
+    let state = DaemonState {
+        engine,
+        config_path: Arc::new(config_path),
+        token: Arc::new(token.clone()),
+        shutdown: CancellationToken::new(),
+    };
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let router = build_router(state);
+
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    TestServer {
+        base_url: format!("http://127.0.0.1:{port}"),
+        token,
+        workspace: ws,
+        _tempdir: td,
+    }
+}
+
+#[tokio::test]
+async fn daemon_enforces_bearer_auth_and_returns_all_five_providers() {
+    let srv = spawn_test_daemon().await;
+    let client = Client::new();
+
+    // Missing token -> 401
+    let r1 = client
+        .get(format!("{}/v1/state", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), 401);
+
+    // Wrong token -> 401
+    let r2 = client
+        .get(format!("{}/v1/state", srv.base_url))
+        .bearer_auth("wrong-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 401);
+
+    // Valid token -> 200 with all 5 providers
+    let r3 = client
+        .get(format!("{}/v1/state", srv.base_url))
+        .bearer_auth(&srv.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), 200);
+    let body: Value = r3.json().await.unwrap();
+    let saved = body["saved_models"].as_object().unwrap();
+    for key in ["magnitude", "openrouter", "openai_compatible", "ollama", "gemini"] {
+        assert!(saved.contains_key(key), "missing provider key {key}");
+    }
+}
+
+#[tokio::test]
+async fn daemon_streams_utf8_sse_diff_hitl_approval_and_writes_file() {
+    let srv = spawn_test_daemon().await;
+    let client = Client::new();
+
+    let resp = client
+        .post(format!("{}/v1/runs", srv.base_url))
+        .bearer_auth(&srv.token)
+        .json(&json!({ "prompt": "Write notes/hello.txt cleanly" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    assert!(
+        ct.contains("text/event-stream") && ct.contains("utf-8"),
+        "Expected UTF-8 SSE header, got: {ct}"
+    );
+
+    let mut stream = resp.bytes_stream();
+    let mut buf = String::new();
+    let mut saw_diff = false;
+    let mut saw_complete = false;
+    let mut tokens = String::new();
+
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.unwrap();
+        let text = std::str::from_utf8(&bytes).expect("SSE chunk must be valid UTF-8");
+        buf.push_str(text);
+
+        while let Some(pos) = buf.find("\n\n") {
+            let frame = buf[..pos].to_string();
+            buf.drain(..pos + 2);
+            for line in frame.lines() {
+                if let Some(data_raw) = line.strip_prefix("data:") {
+                    let ev: AgentEvent = serde_json::from_str(data_raw.trim()).unwrap();
+                    match &ev {
+                        AgentEvent::ToolApprovalRequired {
+                            action_id,
+                            name,
+                            diff_preview,
+                            ..
+                        } => {
+                            assert_eq!(name, "write_file");
+                            let diff = diff_preview.as_ref().expect("F4 DiffPreview must exist");
+                            assert!(diff.is_new_file);
+                            assert!(diff.added_lines.iter().any(|l| l.contains("🚀")));
+                            saw_diff = true;
+
+                            let approve_res = client
+                                .post(format!(
+                                    "{}/v1/actions/{action_id}/respond",
+                                    srv.base_url
+                                ))
+                                .bearer_auth(&srv.token)
+                                .json(&HitlResponse::approve())
+                                .send()
+                                .await
+                                .unwrap();
+                            assert_eq!(approve_res.status(), 200);
+                        }
+                        AgentEvent::Token { content } => tokens.push_str(content),
+                        AgentEvent::Complete { .. } => saw_complete = true,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if saw_complete {
+            break;
+        }
+    }
+
+    assert!(saw_diff);
+    assert!(saw_complete);
+    assert!(tokens.contains('—') && tokens.contains('🚀'));
+    assert!(!tokens.contains('â'));
+
+    let written = std::fs::read_to_string(srv.workspace.join("notes/hello.txt")).unwrap();
+    assert_eq!(written, "UTF-8 clean — ’ “” 🚀\n");
+}
+
+#[tokio::test]
+async fn daemon_crud_routes_config_sessions_workspace_memory_and_interrupt() {
+    let srv = spawn_test_daemon().await;
+    let client = Client::new();
+
+    // 1. Config PATCH with URL normalization & MRU model
+    let patched: Value = client
+        .patch(format!("{}/v1/config", srv.base_url))
+        .bearer_auth(&srv.token)
+        .json(&json!({
+            "context_mode": "high",
+            "safety_mode": "auto",
+            "provider_updates": {
+                "magnitude": {
+                    "url": "100.91.164.14",
+                    "model": "LFM3-1.7B-QAD-Q4_0"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patched["config"]["context_mode"], "high");
+    assert_eq!(patched["config"]["safety_mode"], "auto");
+    assert_eq!(
+        patched["config"]["providers"]["magnitude"]["url"],
+        "http://100.91.164.14:10100/inference/v1"
+    );
+    assert_eq!(patched["active_model"], "LFM3-1.7B-QAD-Q4_0");
+
+    // 2. Sessions CRUD (F3)
+    let created: Value = client
+        .post(format!("{}/v1/sessions", srv.base_url))
+        .bearer_auth(&srv.token)
+        .json(&json!({ "title": "Stage 4 Session" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid = created["id"].as_str().unwrap().to_string();
+
+    let listed: Value = client
+        .get(format!("{}/v1/sessions", srv.base_url))
+        .bearer_auth(&srv.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed["active_session_id"], sid);
+
+    let rename_res = client
+        .patch(format!("{}/v1/sessions/{sid}", srv.base_url))
+        .bearer_auth(&srv.token)
+        .json(&json!({ "title": "Renamed Session" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rename_res.status(), 200);
+
+    let act_res = client
+        .post(format!("{}/v1/sessions/{sid}/activate", srv.base_url))
+        .bearer_auth(&srv.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(act_res.status(), 200);
+
+    let del_res: Value = client
+        .delete(format!("{}/v1/sessions/{sid}", srv.base_url))
+        .bearer_auth(&srv.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(del_res["ok"], true);
+    assert_ne!(del_res["active_session_id"], sid);
+
+    // 3. Workspace Tree & Preview + Guard 403 check (F6)
+    let tree: Value = client
+        .get(format!("{}/v1/workspace/tree", srv.base_url))
+        .bearer_auth(&srv.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        tree["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["name"] == "readme.md")
+    );
+
+    let preview: Value = client
+        .get(format!("{}/v1/workspace/preview?path=readme.md", srv.base_url))
+        .bearer_auth(&srv.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(preview["ok"], true);
+    assert_eq!(preview["total_lines"], 2);
+
+    let escaped = client
+        .get(format!(
+            "{}/v1/workspace/preview?path=../../etc/passwd",
+            srv.base_url
+        ))
+        .bearer_auth(&srv.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(escaped.status(), 403);
+
+    // 4. Memory query + clear
+    let mems: Value = client
+        .get(format!("{}/v1/memory?scope=all", srv.base_url))
+        .bearer_auth(&srv.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(mems["count"].as_u64().unwrap() > 0);
+
+    let cleared: Value = client
+        .post(format!("{}/v1/memory/clear", srv.base_url))
+        .bearer_auth(&srv.token)
+        .json(&json!({ "scope": "all" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cleared["ok"], true);
+
+    // 5. Mid-stream Interrupt
+    let run_resp = client
+        .post(format!("{}/v1/runs", srv.base_url))
+        .bearer_auth(&srv.token)
+        .json(&json!({ "prompt": "SLOW_INTERRUPT_TEST" }))
+        .send()
+        .await
+        .unwrap();
+    let int_res = client
+        .post(format!("{}/v1/runs/interrupt", srv.base_url))
+        .bearer_auth(&srv.token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(int_res.status(), 200);
+
+    let body_text = run_resp.text().await.unwrap();
+    assert!(body_text.contains("\"interrupted\""));
+}

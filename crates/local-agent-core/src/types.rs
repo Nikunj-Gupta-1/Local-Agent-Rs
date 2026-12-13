@@ -1,0 +1,566 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Canonical AI provider identifiers (aligned with latest Local Agent spec: OpenRouter replaces NVIDIA NIM).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    Magnitude,
+    Openrouter,
+    OpenaiCompatible,
+    Ollama,
+    Gemini,
+}
+
+impl ProviderKind {
+    pub const ALL: [ProviderKind; 5] = [
+        ProviderKind::Magnitude,
+        ProviderKind::Openrouter,
+        ProviderKind::OpenaiCompatible,
+        ProviderKind::Ollama,
+        ProviderKind::Gemini,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProviderKind::Magnitude => "magnitude",
+            ProviderKind::Openrouter => "openrouter",
+            ProviderKind::OpenaiCompatible => "openai_compatible",
+            ProviderKind::Ollama => "ollama",
+            ProviderKind::Gemini => "gemini",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            ProviderKind::Magnitude => "Magnitude",
+            ProviderKind::Openrouter => "OpenRouter",
+            ProviderKind::OpenaiCompatible => "OpenAI-Compatible",
+            ProviderKind::Ollama => "Local Ollama",
+            ProviderKind::Gemini => "Google Gemini",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "magnitude" => Some(Self::Magnitude),
+            "openrouter" | "open_router" => Some(Self::Openrouter),
+            "openai_compatible" | "openai-compatible" | "lmstudio" | "lm_studio" | "lm studio" => {
+                Some(Self::OpenaiCompatible)
+            }
+            "ollama" | "local ollama" => Some(Self::Ollama),
+            "gemini" | "google gemini" => Some(Self::Gemini),
+            _ => None,
+        }
+    }
+
+    pub fn editable_endpoint(self) -> bool {
+        !matches!(self, Self::Gemini)
+    }
+
+    pub fn endpoint_label(self) -> &'static str {
+        match self {
+            Self::Magnitude => "Magnitude URL:",
+            Self::Openrouter => "OpenRouter URL:",
+            Self::OpenaiCompatible => "API Base URL:",
+            Self::Ollama => "Ollama URL:",
+            Self::Gemini => "Endpoint:",
+        }
+    }
+
+    pub fn env_api_key(self) -> Option<&'static str> {
+        match self {
+            Self::Magnitude => Some("MAGNITUDE_API_KEY"),
+            Self::Openrouter => Some("OPENROUTER_API_KEY"),
+            Self::OpenaiCompatible => Some("OPENAI_API_KEY"),
+            Self::Ollama => None,
+            Self::Gemini => Some("GEMINI_API_KEY"),
+        }
+    }
+
+    pub fn fallback_models(self) -> &'static [&'static str] {
+        match self {
+            Self::Magnitude => &["default"],
+            Self::Openrouter => &[
+                "openrouter/auto",
+                "anthropic/claude-sonnet-4",
+                "openai/gpt-4o-mini",
+                "google/gemini-2.5-flash",
+                "deepseek/deepseek-chat-v3-0324",
+            ],
+            Self::OpenaiCompatible => &["local-model"],
+            Self::Ollama => &[],
+            Self::Gemini => &[
+                "gemini-2.5-flash",
+                "gemini-2.5-pro",
+                "gemini-2.5-flash-lite",
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextMode {
+    Low,
+    Normal,
+    High,
+}
+
+impl ContextMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Normal => "normal",
+            Self::High => "high",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Low (16k)",
+            Self::Normal => "Normal (64k)",
+            Self::High => "High (128k+)",
+        }
+    }
+
+    pub fn parse_lossy(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "low" | "low 16k" | "low (16k)" | "16k" => Some(Self::Low),
+            "normal" | "normal 64k" | "normal (64k)" | "medium" | "64k" => Some(Self::Normal),
+            "high" | "high 128k+" | "high (128k+)" | "128k" | "128k+" | "cloud" => Some(Self::High),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SafetyMode {
+    Safe,
+    Auto,
+    Strict,
+}
+
+impl SafetyMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Safe => "safe",
+            Self::Auto => "auto",
+            Self::Strict => "strict",
+        }
+    }
+
+    pub fn parse_lossy(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "safe" => Some(Self::Safe),
+            "auto" => Some(Self::Auto),
+            "strict" => Some(Self::Strict),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClassifierMode {
+    #[default]
+    Auto,
+    AlwaysPlan,
+    DirectOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum RouteKind {
+    Direct,
+    Plan,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolFunctionCall {
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub call_type: String,
+    pub function: ToolFunctionCall,
+}
+
+impl ToolCall {
+    pub fn function(id: impl Into<String>, name: impl Into<String>, arguments: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            call_type: "function".to_string(),
+            function: ToolFunctionCall {
+                name: name.into(),
+                arguments: arguments.into(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: Role,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl ChatMessage {
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            role: Role::System,
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: Role::User,
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self {
+            role: Role::Assistant,
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    pub fn assistant_with_tools(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
+        Self {
+            role: Role::Assistant,
+            content: content.into(),
+            tool_calls,
+            tool_call_id: None,
+            name: None,
+        }
+    }
+
+    pub fn tool(
+        tool_call_id: impl Into<String>,
+        name: impl Into<String>,
+        content: impl Into<String>,
+    ) -> Self {
+        Self {
+            role: Role::Tool,
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some(tool_call_id.into()),
+            name: Some(name.into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtaskStatus {
+    #[default]
+    Pending,
+    Running,
+    Done,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subtask {
+    pub id: usize,
+    pub title: String,
+    pub scope: String,
+    #[serde(default)]
+    pub depends_on: Vec<usize>,
+    #[serde(default)]
+    pub status: SubtaskStatus,
+}
+
+/// Visual before/after diff preview attached to write_file / edit_file_lines HITL approvals (F4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffPreview {
+    pub path: String,
+    pub is_new_file: bool,
+    pub start_line: usize,
+    pub context_before: Vec<String>,
+    pub removed_lines: Vec<String>,
+    pub added_lines: Vec<String>,
+    pub context_after: Vec<String>,
+    pub truncated: bool,
+}
+
+/// Live streaming & context utilization telemetry (F5).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageMetrics {
+    pub estimated_input_tokens: usize,
+    pub context_window: usize,
+    pub output_tokens_est: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tok_per_sec: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryItem {
+    pub id: String,
+    pub cite_id: String,
+    pub session_id: String,
+    pub project_path: String,
+    pub timestamp: String,
+    pub category: String,
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
+    #[serde(default)]
+    pub metadata: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentBusMessage {
+    pub sender: String,
+    pub recipient: String,
+    pub message_type: String,
+    pub summary: String,
+    #[serde(default)]
+    pub payload: serde_json::Value,
+    pub timestamp: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionTestResult {
+    pub ok: bool,
+    pub message: String,
+    pub models: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub normalized_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ProviderChunk {
+    Token {
+        content: String,
+    },
+    Thinking {
+        content: String,
+    },
+    ToolCall {
+        tool_call: ToolCall,
+    },
+    Status {
+        message: String,
+    },
+    Done {
+        content: String,
+        thinking: String,
+        tool_calls: Vec<ToolCall>,
+        finish_reason: Option<String>,
+        ttft_ms: Option<u64>,
+        tok_per_sec: Option<f64>,
+        output_tokens_est: usize,
+    },
+    Error {
+        error: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HitlResponse {
+    #[serde(default = "default_true")]
+    pub approved: bool,
+    #[serde(default)]
+    pub feedback: Option<String>,
+    #[serde(default)]
+    pub answer: Option<String>,
+    #[serde(default)]
+    pub edited_subtasks: Option<Vec<Subtask>>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl HitlResponse {
+    pub fn approve() -> Self {
+        Self {
+            approved: true,
+            feedback: None,
+            answer: None,
+            edited_subtasks: None,
+        }
+    }
+
+    pub fn reject(feedback: Option<String>) -> Self {
+        Self {
+            approved: false,
+            feedback,
+            answer: None,
+            edited_subtasks: None,
+        }
+    }
+
+    pub fn answer(answer: impl Into<String>) -> Self {
+        Self {
+            approved: true,
+            feedback: None,
+            answer: Some(answer.into()),
+            edited_subtasks: None,
+        }
+    }
+
+    pub fn cancelled() -> Self {
+        Self {
+            approved: false,
+            feedback: Some("Execution cancelled by user.".to_string()),
+            answer: None,
+            edited_subtasks: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScratchpadSnapshot {
+    pub goal: String,
+    pub plan: Vec<Subtask>,
+    pub files: Vec<String>,
+    pub discoveries: Vec<String>,
+    pub notes: Vec<String>,
+    pub evidence: Vec<String>,
+    pub user_prompts: Vec<String>,
+}
+
+/// Structured event stream emitted by AgentEngine and consumed by CLI and SwiftUI (via daemon SSE).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentEvent {
+    RunStart {
+        run_id: String,
+        session_id: String,
+        prompt: String,
+        project_root: String,
+        timestamp: String,
+    },
+    MemoryRecalled {
+        items: Vec<MemoryItem>,
+    },
+    RouteSelected {
+        route: RouteKind,
+        reason: String,
+    },
+    Status {
+        message: String,
+    },
+    UsageMetrics {
+        metrics: UsageMetrics,
+    },
+    PlannerStart,
+    PlanCreated {
+        complexity: String,
+        reasoning: String,
+        subtasks: Vec<Subtask>,
+    },
+    PlanApprovalRequired {
+        action_id: String,
+        complexity: String,
+        reasoning: String,
+        subtasks: Vec<Subtask>,
+    },
+    PlanUpdated {
+        reason: String,
+        subtasks: Vec<Subtask>,
+    },
+    SubtaskStart {
+        subtask: Subtask,
+    },
+    SubtaskStatusChanged {
+        subtask_id: usize,
+        status: SubtaskStatus,
+    },
+    TurnStart {
+        round: usize,
+    },
+    Thinking {
+        content: String,
+    },
+    Token {
+        content: String,
+    },
+    ToolApprovalRequired {
+        action_id: String,
+        name: String,
+        args: serde_json::Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        diff_preview: Option<DiffPreview>,
+    },
+    ToolExecuting {
+        name: String,
+        args: serde_json::Value,
+    },
+    ToolResult {
+        name: String,
+        ok: bool,
+        result: serde_json::Value,
+    },
+    AskUser {
+        action_id: String,
+        question: String,
+    },
+    UserNotification {
+        title: String,
+        message: String,
+    },
+    AgentMessage {
+        message: AgentBusMessage,
+    },
+    SubtaskEvaluated {
+        subtask_id: usize,
+        attempt: usize,
+        satisfied: bool,
+        reason: String,
+        next_action: String,
+        needs_replan: bool,
+    },
+    ScratchpadUpdated {
+        scratchpad: ScratchpadSnapshot,
+    },
+    Interrupted {
+        message: String,
+    },
+    Error {
+        error: String,
+    },
+    Complete {
+        run_id: String,
+        session_id: String,
+        scratchpad: ScratchpadSnapshot,
+        agent_messages: Vec<AgentBusMessage>,
+        timestamp: String,
+    },
+}
