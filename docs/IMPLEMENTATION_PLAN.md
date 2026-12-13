@@ -123,8 +123,9 @@ Build **`Local-Agent-Rs`** as a clean-slate, high-performance Rust AI agent plat
   - **5-Provider Settings** view (Magnitude, OpenRouter, OpenAI-Compatible / LM Studio, Ollama, Gemini) with inline **Test & Fetch Models**.
   - **Connect / Remote Access** modal showing Local URL, Tailscale IP & MagicDNS URL, live **QR Code** for instant phone login, access token management, and optional `tailscale serve` HTTPS instructions.
 - **Windows 11 Laptop Presence & Always-On Remote Host Packaging:**
-  - Build release `local-agent-daemon.exe` (with embedded Web GUI) and `local-agent-cli.exe`.
-  - Provide a clean **Windows 11 Laptop Launcher / Desktop App Window** (native WebView2/Tauri 2 shell OR lightweight Windows launcher + optional tray/auto-start script + Tailscale firewall helper script) so the GUI opens effortlessly on this laptop while the daemon stays running for your phone & other laptops over Tailscale.
+  - Build release `local-agent-service.exe` (windowless `#![cfg_attr(windows, windows_subsystem = "windows")]` background server so closing terminal tabs or VNC never interrupts it), `local-agent-daemon.exe` (console/sidecar), and `local-agent-cli.exe`.
+  - Deploy via persistent user-level Windows Task Scheduler (`scripts/install-service.cmd`), native Edge/Chrome app launcher (`scripts/open-gui.cmd`), and graceful stop (`scripts/stop-workspace.cmd`).
+  - Enforce Tailscale-only network visibility on Windows 11: keep shared LAN/Ethernet on the **`Public`** profile and **`Tailscale`** on **`Private`** so `local-agent-service.exe` (`:7860`) and local model servers (`:10100`, `:1234`, `:11434`) remain blocked on shared LANs while reachable over Tailscale (`100.64.0.0/10`) and `127.0.0.1`.
 - **Full E2E Verification:**
   - `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, frontend build/tests.
   - Live multi-provider runs (Magnitude, LM Studio, Ollama) with UTF-8 integrity check, HITL F4 DiffPreview approval, mid-stream Stop/Redirect, and desktop + phone layout checks over Tailscale.

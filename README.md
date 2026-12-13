@@ -29,9 +29,11 @@ crates/
 │                         # non-deadlocking HitlGate, and Planner/Executor/Critic engine
 ├── local-agent-cli/      # Terminal REPL, slash commands, setup wizard, ANSI diff/metrics UI
 └── local-agent-daemon/   # Dual-mode axum HTTP/JSON + strict UTF-8 SSE server:
-                          #   --serve:   persistent localhost + Tailscale host serving `web/dist`
+                          #   local-agent-service.exe: windowless Windows background server
+                          #              (`windows_subsystem = "windows"`) serving `web/dist`
                           #              with cookie + Bearer auth, QR pairing & remote folder browser
-                          #   (default): 127.0.0.1:0 ephemeral sidecar + stdout JSON handshake
+                          #   local-agent-daemon.exe: console/sidecar binary (`--serve` or
+                          #              127.0.0.1:0 ephemeral sidecar + stdout JSON handshake)
 web/                      # Responsive Laptop & Phone Web GUI + Installable PWA
                           # (React 19 + Vite 8 + TypeScript 7 + Tailwind CSS v4 + KaTeX + QR)
 scripts/                  # Windows 11 start/stop/status/open-gui/service/firewall scripts (.ps1 & .cmd)
@@ -93,20 +95,22 @@ All scripts include `.cmd` wrappers so they work even under Windows PowerShell's
 .\scripts\uninstall-service.cmd
 ```
 
-### Accessing from iPhone or MacBook over Tailscale
+### Accessing from iPhone or MacBook over Tailscale (Network Visibility & Firewall)
 1. Click **Tailscale QR** (green Wi-Fi icon) in the top bar on this laptop to scan the pairing QR code from your phone — or open `http://<tailscale-ip>:7860` and enter the Access Token shown by `.\scripts\status-workspace.cmd`.
-2. **If Windows Defender Firewall blocks inbound port `7860` from other Tailscale devices**, choose either:
-   - **Option A (Tailscale-only Firewall Rule — run once in Administrator PowerShell):**
+2. **Keep services invisible on shared/campus LAN while reachable over Tailscale (recommended):**
+   - Set your Wi-Fi / Ethernet adapter's Windows network profile to **`Public`** and keep the **`Tailscale`** interface set to **`Private`** (and ensure inbound firewall rules for `local-agent-service.exe` `:7860`, `magnitude-service.exe` `:10100`, `LM Studio` `:1234`, and `ollama.exe` `:11434` apply to **`Private`** only). That blocks inbound connections on your shared LAN IP while keeping all four services reachable strictly over Tailscale (`100.64.0.0/10`) and `127.0.0.1`.
+   - **Option A — Tailscale-only Firewall Rule (run once in Administrator PowerShell):**
      ```powershell
      powershell -ExecutionPolicy Bypass -File .\scripts\setup-firewall.ps1
      ```
-     Allows inbound TCP `7860` strictly from the Tailscale subnet (`100.64.0.0/10`) and `127.0.0.1`.
-   - **Option B (Trusted Tailscale HTTPS — no firewall rule needed):**
+     Allows inbound TCP `7860` strictly on the `Private` profile from the Tailscale subnet (`100.64.0.0/10`) and `127.0.0.1`.
+   - **Option B — Trusted Tailscale HTTPS (no firewall rule needed):**
      Enable Serve on your tailnet once, then run:
      ```powershell
      tailscale serve --bg 7860
      ```
-3. **iPhone PWA Install:** Open the workspace URL in Safari → tap **Share** → **Add to Home Screen**.
+3. **No open terminal tab required:** `.\scripts\install-service.cmd` runs the windowless `local-agent-service.exe` (`#![cfg_attr(windows, windows_subsystem = "windows")]`), logging to `%LOCALAPPDATA%\LocalAgent\logs\service.log`. Closing terminal tabs, browser windows, or VNC/virtual displays will not stop the server.
+4. **iPhone PWA Install:** Open the workspace URL in Safari → tap **Share** → **Add to Home Screen**.
 
 ---
 
