@@ -2,11 +2,11 @@
 
 > [!IMPORTANT]
 > **Platform & Product Direction (Remote AI Workspace on Windows 11, Accessible Anywhere Over Tailscale)**
-> Stages 1–4 (`local-agent-core`, `local-agent-cli`, and `local-agent-daemon`) were built and verified on macOS using Rust `1.100.1` (`edition = "2024"`). Active development is now on a **Windows 11 laptop (`nikunj-asus`, Tailscale IP `100.91.164.14`)** running **Magnitude**, **LM Studio**, and **Ollama** locally.
+> Stages 1–4 (`local-agent-core`, `local-agent-cli`, and `local-agent-daemon`) were built and verified on macOS using Rust `1.100.1` (`edition = "2024"`). Active hosting targets a **Windows 11 laptop (`my-host`, Tailscale `<tailscale-ip>`)** running **Magnitude**, **LM Studio**, and **Ollama** locally, with foreground macOS support added via `scripts/macos/`.
 >
-> **End Goal:** Turn this Windows 11 machine into an always-available **remote AI coding & workspace host** powered by local models, with a single responsive GUI that:
-> 1. **Works cleanly right on this Windows 11 laptop** (locally at `http://127.0.0.1:7860` and via desktop app/launcher window).
-> 2. **Is accessible from any phone (e.g. iPhone) or laptop (e.g. MacBook / Windows) over Tailscale** (`http://100.91.164.14:7860` or MagicDNS `nikunj-asus`), looking polished and ergonomic on both **desktop/laptop screens** and **mobile phone screens** (installable PWA).
+> **End Goal:** Turn a Windows 11 machine into an always-available **remote AI coding & workspace host** powered by local models, with a single responsive GUI that:
+> 1. **Works cleanly right on the host laptop** (locally at `http://127.0.0.1:7860` and via desktop app/launcher window).
+> 2. **Is accessible from any phone (e.g. iPhone) or laptop (e.g. MacBook / Windows) over Tailscale** (`http://<tailscale-ip>:7860` or MagicDNS `my-host.tailnet.ts.net`), looking polished and ergonomic on both **desktop/laptop screens** and **mobile phone screens** (installable PWA).
 > 3. **Uses only the latest stable toolchains and frameworks** (Rust `1.100.1` `edition = "2024"`, Visual Studio BuildTools 2026 `18.13.0`, Node.js `26.15.0` LTS, WebView2 `159+`, latest Vite + React + TypeScript + Tailwind CSS v4).
 > 4. **Preserves the macOS return path:** All Windows-specific Rust code stays gated behind `#[cfg(windows)]` and the `/v1/*` HTTP/JSON + strict UTF-8 SSE API (plus `--port 0` sidecar handshake mode) stays backward-compatible so the optional native SwiftUI macOS app (Appendix below) can still be built later without rewriting core or daemon code.
 
@@ -17,7 +17,7 @@
 Build **`Local-Agent-Rs`** as a clean-slate, high-performance Rust AI agent platform replacing the legacy Python `local-agent` (synced through commit `f06a9c3`):
 
 - **Unified Authenticated Rust Server (`local-agent-daemon`):**
-  - **Workspace Server Mode (`--serve` / default for remote hosting):** Binds configured host/port (e.g., `0.0.0.0:7860` or `127.0.0.1` + Tailscale IPv4 `100.91.164.14:7860`), serves the compiled responsive Web/PWA GUI directly from `/` alongside all `/v1/*` JSON + strict UTF-8 SSE endpoints, supports persistent access token/passphrase login with `HttpOnly; SameSite=Lax` session cookies (plus `Authorization: Bearer <token>` header and optional seamless localhost auto-auth), and exposes Tailscale connection info + QR code pairing for phones.
+  - **Workspace Server Mode (`--serve` / default for remote hosting):** Binds configured host/port (e.g., `0.0.0.0:7860` or `127.0.0.1` + Tailscale IPv4 `<tailscale-ip>:7860`), serves the compiled responsive Web/PWA GUI directly from `/` alongside all `/v1/*` JSON + strict UTF-8 SSE endpoints, supports persistent access token/passphrase login with `HttpOnly; SameSite=Lax` session cookies (plus `Authorization: Bearer <token>` header and optional seamless localhost auto-auth), and exposes Tailscale connection info + QR code pairing for phones.
   - **Sidecar Mode (`--sidecar` / `--port 0`):** Preserves ephemeral `127.0.0.1:0` bind, single-line stdout JSON readiness handshake (`{"status":"ready","port":...,"token":"...","version":"0.1.0"}`), `stderr`-only `tracing`, and `stdin`-EOF auto-exit for local desktop wrappers (Windows Tauri/launcher or future macOS SwiftUI).
 - **5 AI Providers:** **Magnitude**, **OpenRouter**, **OpenAI-Compatible** (alias `lmstudio`), **Local Ollama**, and **Google Gemini**.
 - **Features Included (`F1`–`F6`):**
@@ -90,7 +90,7 @@ Build **`Local-Agent-Rs`** as a clean-slate, high-performance Rust AI agent plat
     - Existing `Authorization: Bearer <token>` header unchanged on `/v1/*`.
     - Cookie session auth (`POST /v1/auth/login`, `POST /v1/auth/logout`, `GET /v1/auth/status`) using `HttpOnly; SameSite=Lax` cookies backed by a persistent auto-generated (or user-configured) workspace access token/passphrase, plus optional seamless localhost auto-auth on `127.0.0.1` so local access on this laptop requires zero extra friction.
   - Remote workspace endpoints:
-    - `GET /v1/server/info`: returns local URL (`http://127.0.0.1:<port>`), detected Tailscale IPv4 (`100.91.164.14`), MagicDNS hostname (`nikunj-asus`), reachable Tailscale URL, and QR pairing payload.
+    - `GET /v1/server/info`: returns local URL (`http://127.0.0.1:<port>`), detected Tailscale IPv4 (`100.64.0.10`), MagicDNS hostname (`my-host.tailnet.ts.net`), reachable Tailscale URL, and QR pairing payload.
     - `GET /v1/workspace/browse`: browse directories on this Windows 11 host safely so users on a phone or MacBook can switch workspace folders remotely.
   - Serve built static frontend assets (`web/dist`) directly from `local-agent-daemon` at `/` with SPA fallback and explicit UTF-8 headers (single binary deployment, no separate frontend server needed in production!).
 - **Responsive Web/Mobile Frontend (`web/` — Latest Vite + React + TypeScript + Tailwind CSS v4):**
@@ -106,7 +106,7 @@ Build **`Local-Agent-Rs`** as a clean-slate, high-performance Rust AI agent plat
 - **Stage 5B Verification Gate:**
   - `cargo clippy --workspace --all-targets -- -D warnings` & `cargo test --workspace` (including new auth cookie, server-info, and remote workspace browse tests).
   - Frontend typecheck + production build (`npm run build`) embedded/served cleanly by `local-agent-daemon`.
-  - Live verification on this Windows 11 laptop (`http://127.0.0.1:7860`) AND via Tailscale IP (`http://100.91.164.14:7860`), tested across both desktop (`1440×900`) and phone (`390×844`) viewports with live streaming from local models.
+  - Live verification on the Windows 11 host (`http://127.0.0.1:7860`) AND via Tailscale IP (`http://<tailscale-ip>:7860`), tested across both desktop (`1440×900`) and phone (`390×844`) viewports with live streaming from local models.
 
 ### Stage 6: Interactive Cards (`F4` Diffs), Inspector, Memory Browser, 5-Provider Settings, Laptop Launcher/Window & Full E2E
 *Goal: Complete every interactive card, modal, laptop native viewer/tray launcher, Tailscale remote setup polish, and full end-to-end verification across desktop & mobile.*

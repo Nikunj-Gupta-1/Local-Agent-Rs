@@ -4,13 +4,13 @@ use local_agent_core::providers::{build_provider, ChatRequest};
 use local_agent_core::types::{ChatMessage, ContextMode, ProviderChunk, ProviderKind};
 use tokio_util::sync::CancellationToken;
 
-/// Live smoke test against Magnitude (100.91.164.14:10100, LFM3-1.7B-QAD-Q4_0, 128k).
+/// Live smoke test against Magnitude (set `MAGNITUDE_TEST_URL`, default `127.0.0.1:10100`, LFM3-1.7B-QAD-Q4_0, 128k).
 /// Run with:
-///   cargo test -p local-agent-core --test stage2_live_magnitude -- --ignored --nocapture
+///   MAGNITUDE_TEST_URL=127.0.0.1 cargo test -p local-agent-core --test stage2_live_magnitude -- --ignored --nocapture
 #[tokio::test]
 #[ignore = "live network test against Magnitude server"]
 async fn live_magnitude_connect_and_clean_utf8_stream() {
-    let url = std::env::var("MAGNITUDE_TEST_URL").unwrap_or_else(|_| "100.91.164.14".to_string());
+    let url = std::env::var("MAGNITUDE_TEST_URL").unwrap_or_else(|_| "127.0.0.1".to_string());
     let model = std::env::var("MAGNITUDE_TEST_MODEL")
         .unwrap_or_else(|_| "hf:LiquidAI/LFM3-1.7B-GGUF/LFM3-1.7B-QAD-Q4_0.gguf".to_string());
 

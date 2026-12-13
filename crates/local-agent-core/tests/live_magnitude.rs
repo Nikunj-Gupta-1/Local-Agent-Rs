@@ -6,7 +6,7 @@ use local_agent_core::types::{
 use std::time::{Duration, Instant};
 
 fn build_live_engine(td: &tempfile::TempDir, safety: SafetyMode, classifier: ClassifierMode) -> AgentEngine {
-    let url = std::env::var("MAGNITUDE_TEST_URL").unwrap_or_else(|_| "100.91.164.14".to_string());
+    let url = std::env::var("MAGNITUDE_TEST_URL").unwrap_or_else(|_| "127.0.0.1".to_string());
     let model = std::env::var("MAGNITUDE_TEST_MODEL")
         .unwrap_or_else(|_| "hf:LiquidAI/LFM3-1.7B-GGUF/LFM3-1.7B-QAD-Q4_0.gguf".to_string());
 
@@ -38,9 +38,9 @@ fn build_live_engine(td: &tempfile::TempDir, safety: SafetyMode, classifier: Cla
     .unwrap()
 }
 
-/// Full Live E2E Suite against Magnitude (100.91.164.14:10100, LFM3-1.7B-QAD-Q4_0, 128k).
+/// Full Live E2E Suite against Magnitude (set `MAGNITUDE_TEST_URL`, default `127.0.0.1:10100`, LFM3-1.7B-QAD-Q4_0, 128k).
 /// Run with:
-///   cargo test --offline -p local-agent-core --test live_magnitude -- --ignored --nocapture
+///   MAGNITUDE_TEST_URL=127.0.0.1 cargo test --offline -p local-agent-core --test live_magnitude -- --ignored --nocapture
 #[tokio::test]
 #[ignore = "live E2E test against Magnitude LFM3-1.7B server"]
 async fn live_e2e_direct_multiturn_tools_plan_hitl_and_interrupt() {

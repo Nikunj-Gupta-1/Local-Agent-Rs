@@ -173,7 +173,7 @@ impl Default for ProvidersConfig {
                 model: "openrouter/auto".to_string(),
                 recent_models: Vec::new(),
                 context_window: Some(131_072),
-                site_url: Some("https://github.com/Nikunj-Gupta-1/local-agent".to_string()),
+                site_url: Some("https://github.com/Nikunj-Gupta-1/Local-Agent-Rs".to_string()),
                 app_name: Some("Local Agent".to_string()),
             },
             openai_compatible: ProviderSettings {
@@ -553,8 +553,8 @@ pub fn expand_tilde(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// Normalize bare IP (`100.91.164.14`), host:port (`100.91.164.14:10100`),
-/// or full URL (`http://100.91.164.14:10100/inference/v1/`) cleanly for Magnitude.
+/// Normalize bare IP (`100.64.0.10`), host:port (`100.64.0.10:10100`),
+/// or full URL (`http://100.64.0.10:10100/inference/v1/`) cleanly for Magnitude.
 pub fn normalize_magnitude_url(raw: &str) -> String {
     let val = raw.trim();
     if val.is_empty() {
@@ -638,24 +638,24 @@ mod tests {
     #[test]
     fn url_normalization_matches_expected_formats() {
         assert_eq!(
-            normalize_magnitude_url("100.91.164.14"),
-            "http://100.91.164.14:10100/inference/v1"
+            normalize_magnitude_url("100.64.0.10"),
+            "http://100.64.0.10:10100/inference/v1"
         );
         assert_eq!(
-            normalize_magnitude_url("10.30.90.212:10100"),
-            "http://10.30.90.212:10100/inference/v1"
+            normalize_magnitude_url("192.0.2.10:10100"),
+            "http://192.0.2.10:10100/inference/v1"
         );
         assert_eq!(
-            normalize_magnitude_url("http://10.30.90.212:10100/inference/v1/"),
-            "http://10.30.90.212:10100/inference/v1"
+            normalize_magnitude_url("http://192.0.2.10:10100/inference/v1/"),
+            "http://192.0.2.10:10100/inference/v1"
         );
         assert_eq!(
             normalize_magnitude_url("https://laptop.ts.net/inference/v1"),
             "https://laptop.ts.net/inference/v1"
         );
         assert_eq!(
-            normalize_openai_base_url("10.30.90.212:1234", DEFAULT_OPENAI_COMPAT_URL),
-            "http://10.30.90.212:1234/v1"
+            normalize_openai_base_url("192.0.2.10:1234", DEFAULT_OPENAI_COMPAT_URL),
+            "http://192.0.2.10:1234/v1"
         );
         assert_eq!(
             normalize_openai_base_url("https://openrouter.ai/api/v1/", DEFAULT_OPENROUTER_URL),
@@ -673,7 +673,7 @@ mod tests {
             context_mode: ContextMode::Low,
             ..Default::default()
         };
-        cfg.set_provider_url(ProviderKind::Magnitude, "100.91.164.14");
+        cfg.set_provider_url(ProviderKind::Magnitude, "100.64.0.10");
         cfg.set_provider_model(
             ProviderKind::Magnitude,
             "hf:LiquidAI/LFM3-1.7B-GGUF/LFM3-1.7B-QAD-Q4_0.gguf",
@@ -686,7 +686,7 @@ mod tests {
         let loaded = AppConfig::load(&cfg_path).unwrap();
         assert_eq!(
             loaded.providers.magnitude.url,
-            "http://100.91.164.14:10100/inference/v1"
+            "http://100.64.0.10:10100/inference/v1"
         );
         assert_eq!(
             loaded.providers.ollama.model,

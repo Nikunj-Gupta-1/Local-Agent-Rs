@@ -300,7 +300,7 @@ async fn daemon_crud_routes_config_sessions_workspace_memory_and_interrupt() {
             "safety_mode": "auto",
             "provider_updates": {
                 "magnitude": {
-                    "url": "100.91.164.14",
+                    "url": "100.64.0.10",
                     "model": "LFM3-1.7B-QAD-Q4_0"
                 }
             }
@@ -315,7 +315,7 @@ async fn daemon_crud_routes_config_sessions_workspace_memory_and_interrupt() {
     assert_eq!(patched["config"]["safety_mode"], "auto");
     assert_eq!(
         patched["config"]["providers"]["magnitude"]["url"],
-        "http://100.91.164.14:10100/inference/v1"
+        "http://100.64.0.10:10100/inference/v1"
     );
     assert_eq!(patched["active_model"], "LFM3-1.7B-QAD-Q4_0");
 
