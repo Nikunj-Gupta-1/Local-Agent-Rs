@@ -111,7 +111,7 @@ GPU_TIERS: dict[str, GpuTierProfile] = {
         display_name="NVIDIA T4 (16 GB)",
         default_model="gemma4:12b",
         alternates=("qwen3.5:9b", "nemotron-3.5-bolt:e4b"),
-        num_ctx=65_536,
+        num_ctx=32_768,
         idle_timeout_secs=600,
         est_cu_per_hour=1.3,
     ),
@@ -232,38 +232,70 @@ class ColabCli:
         try:
             in_bytes = stdin_text.encode("utf-8") if stdin_text is not None else None
             out_b, err_b = await asyncio.wait_for(proc.communicate(in_bytes), timeout=timeout_secs)
-        except asyncio.TimeoutError:
+        except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
             with contextlib.suppress(ProcessLookupError):
                 proc.kill()
-            await proc.wait()
-            raise TimeoutError(f"Command timed out: {self.binary} {' '.join(args)}")
+            with contextlib.suppress(Exception):
+                await proc.wait()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            raise TimeoutError(f"Command timed out: {self.binary} {' '.join(args)}") from exc
         return (
             proc.returncode or 0,
             out_b.decode("utf-8", errors="replace"),
             err_b.decode("utf-8", errors="replace"),
         )
 
+    async def stop_orphaned_sessions(self) -> int:
+        """Stop any server-side `[?] <endpoint>` sessions missing from local sessions.json."""
+        stopped = 0
+        try:
+            rc, out, _err = await self._run(["sessions"], timeout_secs=25.0)
+            if rc != 0 or not out:
+                return 0
+            for line in out.splitlines():
+                m = re.match(r"^\s*\[\?\]\s+(\S+)", line)
+                if m:
+                    endpoint = m.group(1)
+                    log.warning("Stopping orphaned Colab backend session '%s'...", endpoint)
+                    rc2, _o2, _e2 = await self._run(["stop", "-s", endpoint], timeout_secs=45.0)
+                    if rc2 == 0:
+                        stopped += 1
+        except Exception as exc:
+            log.warning("Orphaned session check failed: %s", exc)
+        return stopped
+
     async def new_session(self, name: str, gpu: str, high_mem: bool = True) -> None:
         args = ["new", "-s", name, "--gpu", gpu]
-        use_hm = high_mem and (self._high_mem_supported is not False)
-        if use_hm:
-            rc, out, err = await self._run([*args, "--high-mem"], timeout_secs=180.0)
-            if rc == 0:
-                self._high_mem_supported = True
-                return
-            combined = f"{out}\n{err}".lower()
-            if "no such option" in combined or "unrecognized" in combined or "high-mem" in combined:
-                log.info("--high-mem not supported by installed colab CLI; retrying without it.")
-                self._high_mem_supported = False
-            else:
-                raise RuntimeError(f"colab new --gpu {gpu} failed (rc={rc}): {(err or out).strip()}")
+        # L4 only offers a single Standard shape in Colab CLI; skip --high-mem for L4
+        use_hm = high_mem and gpu.upper() != "L4" and (self._high_mem_supported is not False)
+        try:
+            if use_hm:
+                rc, out, err = await self._run([*args, "--high-mem"], timeout_secs=180.0)
+                if rc == 0:
+                    self._high_mem_supported = True
+                    return
+                combined = f"{out}\n{err}".lower()
+                if "no such option" in combined or "unrecognized" in combined:
+                    log.info("--high-mem not supported by installed colab CLI; retrying without it.")
+                    self._high_mem_supported = False
+                else:
+                    raise RuntimeError(f"colab new --gpu {gpu} failed (rc={rc}): {(err or out).strip()}")
 
-        rc, out, err = await self._run(args, timeout_secs=180.0)
-        if rc != 0:
-            raise RuntimeError(f"colab new --gpu {gpu} failed (rc={rc}): {(err or out).strip()}")
+            rc, out, err = await self._run(args, timeout_secs=180.0)
+            if rc != 0:
+                raise RuntimeError(f"colab new --gpu {gpu} failed (rc={rc}): {(err or out).strip()}")
+        except (TimeoutError, asyncio.CancelledError):
+            await self.stop_orphaned_sessions()
+            raise
 
     async def exec_code(self, name: str, code: str, timeout_secs: float = 480.0) -> str:
-        rc, out, err = await self._run(["exec", "-s", name], stdin_text=code, timeout_secs=timeout_secs)
+        cli_timeout = max(60, int(timeout_secs))
+        rc, out, err = await self._run(
+            ["exec", "-s", name, "--timeout", str(cli_timeout)],
+            stdin_text=code,
+            timeout_secs=timeout_secs,
+        )
         if rc != 0:
             raise RuntimeError(f"colab exec failed (rc={rc}): {(err or out).strip()}")
         return out
@@ -273,12 +305,16 @@ class ColabCli:
         name: str,
         code: str,
         cancel_event: asyncio.Event | None = None,
+        timeout_secs: float = 600.0,
     ) -> AsyncIterator[str]:
+        cli_timeout = max(60, int(timeout_secs))
         proc = await asyncio.create_subprocess_exec(
             self.binary,
             "exec",
             "-s",
             name,
+            "--timeout",
+            str(cli_timeout),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -335,7 +371,8 @@ class ColabCli:
     async def stop_session(self, name: str) -> bool:
         try:
             rc, _out, _err = await self._run(["stop", "-s", name], timeout_secs=45.0)
-            return rc == 0
+            orphans = await self.stop_orphaned_sessions()
+            return rc == 0 or orphans > 0
         except Exception as exc:
             log.warning("colab stop -s %s raised: %s", name, exc)
             return False
@@ -392,10 +429,20 @@ model = cfg["model"]
 num_ctx = int(cfg["num_ctx"])
 
 if shutil.which("ollama") is None:
+    if shutil.which("zstd") is None:
+        print("__BOOT_STATUS__:Installing zstd prerequisite (~4s)...", flush=True)
+        apt_prefix = "" if os.geteuid() == 0 else "sudo "
+        zr = subprocess.run(
+            ["sh", "-c", f"{{apt_prefix}}apt-get update -qq && {{apt_prefix}}apt-get install -y -qq zstd"],
+            capture_output=True,
+            text=True,
+        )
+        if zr.returncode != 0:
+            raise RuntimeError(f"zstd install failed: {{(zr.stderr or zr.stdout)[-400:]}}")
     print("__BOOT_STATUS__:Installing Ollama binary (~6s)...", flush=True)
     r = subprocess.run(["sh", "-c", "curl -fsSL https://ollama.com/install.sh | sh"], capture_output=True, text=True)
     if r.returncode != 0:
-        raise RuntimeError(f"Ollama install failed: {{r.stderr[-400:]}}")
+        raise RuntimeError(f"Ollama install failed: {{(r.stderr or r.stdout)[-500:]}}")
 
 def ollama_healthy():
     try:
@@ -428,15 +475,41 @@ if not ollama_healthy():
     else:
         raise RuntimeError("Ollama server failed to become healthy on 127.0.0.1:11434")
 
+# Stream ollama pull progress over localhost HTTP so status updates keep flowing
 print(f"__BOOT_STATUS__:Pulling {{model}} via Ollama CDN...", flush=True)
-pull_env = os.environ.copy()
-pull_env["OLLAMA_HOST"] = "127.0.0.1:11434"
-pull = subprocess.run(["ollama", "pull", model], env=pull_env, capture_output=True, text=True)
-if pull.returncode != 0:
-    raise RuntimeError(f"ollama pull {{model}} failed: {{(pull.stderr or pull.stdout)[-400:]}}")
+pull_req = urllib.request.Request(
+    "http://127.0.0.1:11434/api/pull",
+    data=json.dumps({{"model": model, "stream": True}}).encode("utf-8"),
+    headers={{"Content-Type": "application/json"}},
+    method="POST",
+)
+last_log_ts = time.time()
+last_pct = -1
+with urllib.request.urlopen(pull_req, timeout=480) as pull_resp:
+    for raw_line in pull_resp:
+        line_str = raw_line.decode("utf-8", errors="replace").strip()
+        if not line_str:
+            continue
+        ev = json.loads(line_str)
+        if ev.get("error"):
+            raise RuntimeError(f"ollama pull {{model}} failed: {{ev['error']}}")
+        total = int(ev.get("total") or 0)
+        completed = int(ev.get("completed") or 0)
+        now_ts = time.time()
+        if total > 0:
+            pct = int((completed * 100) / total)
+            if pct >= last_pct + 10 or (now_ts - last_log_ts) >= 8.0:
+                gb_done = completed / (1024 ** 3)
+                gb_tot = total / (1024 ** 3)
+                print(f"__BOOT_STATUS__:Pulling {{model}}: {{pct}}% ({{gb_done:.1f}}/{{gb_tot:.1f}} GB)", flush=True)
+                last_pct = pct
+                last_log_ts = now_ts
+        elif (now_ts - last_log_ts) >= 8.0 and ev.get("status"):
+            print(f"__BOOT_STATUS__:Pulling {{model}}: {{ev['status']}}", flush=True)
+            last_log_ts = now_ts
 
 print(f"__BOOT_STATUS__:Warming {{model}} into GPU VRAM (ctx={{num_ctx}})...", flush=True)
-warm_body = json.dumps({{"model": model, "keep_alive": -1, "options": {{"num_ctx": num_ctx}}}}).encode("utf-8")
+warm_body = json.dumps({{"model": model, "prompt": "", "stream": False, "keep_alive": -1, "options": {{"num_ctx": num_ctx}}}}).encode("utf-8")
 req = urllib.request.Request(
     "http://127.0.0.1:11434/api/generate",
     data=warm_body,
@@ -657,12 +730,17 @@ class ColabBridgeManager:
                     on_status(f"Detected {gpu_name} ({vram_mib} MiB) -> loading {model}...")
 
                 boot_script = build_remote_ollama_start_script(model=model, num_ctx=tier.num_ctx)
+                remote_tail: list[str] = []
                 async for line in self.cli.exec_stream(self.config.session_name, boot_script):
                     if line.startswith("__BOOT_STATUS__:"):
                         st = line.removeprefix("__BOOT_STATUS__:").strip()
                         log.info("[remote] %s", st)
                         if on_status:
                             on_status(st)
+                    elif line.strip() and not line.startswith("__BOOT_READY__:"):
+                        remote_tail.append(line.strip())
+                        if len(remote_tail) > 12:
+                            remote_tail.pop(0)
 
                 self.active_tier = tier
                 self.active_gpu_name = gpu_name
@@ -670,7 +748,9 @@ class ColabBridgeManager:
                 self.active_model = model
                 self.last_activity_at = time.monotonic()
                 return tier, model
-            except Exception:
+            except Exception as exc:
+                tail_note = f" | remote output: {' / '.join(remote_tail[-4:])}" if remote_tail else ""
+                log.error("Colab bootstrap failed: %s%s", exc, tail_note)
                 await self._stop_vm_unlocked(reason="bootstrap failed")
                 raise
 

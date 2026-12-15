@@ -103,6 +103,16 @@ def test_classify_gpu_maps_all_colab_nvidia_tiers() -> None:
     assert cb.classify_gpu("Tesla T4", 15_360).default_model == "gemma4:12b"
 
 
+def test_remote_ollama_bootstrap_script_is_valid_python_and_installs_zstd() -> None:
+    script = cb.build_remote_ollama_start_script(model="gemma4:26b", num_ctx=65536)
+    compile(script, "<remote_ollama_start>", "exec")
+    assert 'shutil.which("zstd")' in script
+    assert "apt-get install -y -qq zstd" in script
+    assert script.index("zstd") < script.index("https://ollama.com/install.sh")
+    assert "/api/pull" in script
+    assert '"prompt": ""' in script
+
+
 def test_parse_usage_balance_handles_variants() -> None:
     assert cb.parse_usage_balance("Available compute units: 598.42") == pytest.approx(598.42)
     assert cb.parse_usage_balance("412.5 CU remaining") == pytest.approx(412.5)

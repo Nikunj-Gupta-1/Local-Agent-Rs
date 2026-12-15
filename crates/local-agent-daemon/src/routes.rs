@@ -53,6 +53,7 @@ pub struct DaemonRouterOptions {
 struct RouterCtx {
     daemon: DaemonState,
     opts: DaemonRouterOptions,
+    network: Arc<RwLock<NetworkInfo>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -230,9 +231,11 @@ pub fn build_router(state: DaemonState) -> Router {
 
 pub fn build_router_with_options(state: DaemonState, opts: DaemonRouterOptions) -> Router {
     let auth = opts.auth.clone();
+    let network = Arc::new(RwLock::new(opts.network.clone()));
     let ctx = RouterCtx {
         daemon: state,
         opts,
+        network,
     };
 
     let public_auth = Router::new()
@@ -317,19 +320,51 @@ fn build_state_response(state: &DaemonState) -> DaemonStateResponse {
     }
 }
 
-fn build_server_info_json(ctx: &RouterCtx) -> Value {
+async fn current_network_info(ctx: &RouterCtx) -> NetworkInfo {
+    let cached = ctx
+        .network
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| ctx.opts.network.clone());
+
+    let needs_refresh = cached.tailscale_ip.is_none()
+        || cached
+            .tailscale_dns
+            .as_deref()
+            .is_none_or(|dns| !dns.contains('.'));
+
+    if !needs_refresh {
+        return cached;
+    }
+
+    if let Ok(fresh) = tokio::task::spawn_blocking(detect_network_info).await {
+        let mut updated = cached.clone();
+        if fresh.tailscale_ip.is_some() {
+            updated.tailscale_ip = fresh.tailscale_ip;
+        }
+        if let Some(ref dns) = fresh.tailscale_dns
+            && (dns.contains('.') || updated.tailscale_dns.is_none())
+        {
+            updated.tailscale_dns = fresh.tailscale_dns;
+        }
+        if let Ok(mut guard) = ctx.network.write() {
+            *guard = updated.clone();
+        }
+        return updated;
+    }
+
+    cached
+}
+
+fn build_server_info_json(ctx: &RouterCtx, net: &NetworkInfo) -> Value {
     let port = ctx.opts.port;
     let token = ctx.opts.auth.current_token();
     let local_url = format!("http://127.0.0.1:{port}");
-    let tailscale_url = ctx
-        .opts
-        .network
+    let tailscale_url = net
         .tailscale_ip
         .as_ref()
         .map(|ip| format!("http://{ip}:{port}"));
-    let tailscale_dns_url = ctx
-        .opts
-        .network
+    let tailscale_dns_url = net
         .tailscale_dns
         .as_ref()
         .map(|dns| format!("http://{dns}:{port}"));
@@ -340,15 +375,15 @@ fn build_server_info_json(ctx: &RouterCtx) -> Value {
     let pair_url = format!("{pair_base}/?pair={token}");
 
     json!({
-        "hostname": ctx.opts.network.hostname,
-        "os": ctx.opts.network.os,
+        "hostname": net.hostname,
+        "os": net.os,
         "port": port,
         "bind_host": ctx.opts.bind_host,
         "serve_mode": ctx.opts.serve_mode,
         "web_ui_ready": ctx.opts.web_dir.is_some(),
         "local_url": local_url,
-        "tailscale_ip": ctx.opts.network.tailscale_ip,
-        "tailscale_dns": ctx.opts.network.tailscale_dns,
+        "tailscale_ip": net.tailscale_ip,
+        "tailscale_dns": net.tailscale_dns,
         "tailscale_url": tailscale_url,
         "tailscale_dns_url": tailscale_dns_url,
         "pair_url": pair_url,
@@ -420,7 +455,8 @@ async fn get_state(State(ctx): State<RouterCtx>) -> Json<DaemonStateResponse> {
 }
 
 async fn server_info(State(ctx): State<RouterCtx>) -> Json<Value> {
-    Json(build_server_info_json(&ctx))
+    let net = current_network_info(&ctx).await;
+    Json(build_server_info_json(&ctx, &net))
 }
 
 async fn rotate_token(
@@ -455,7 +491,8 @@ async fn rotate_token(
     }
 
     let cookie = build_session_cookie_header(&next_token, 60 * 60 * 24 * 30);
-    let mut resp = Json(build_server_info_json(&ctx)).into_response();
+    let net = current_network_info(&ctx).await;
+    let mut resp = Json(build_server_info_json(&ctx, &net)).into_response();
     if let Ok(val) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, val);
     }

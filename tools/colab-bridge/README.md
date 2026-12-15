@@ -27,10 +27,12 @@ Use your **Google AI Pro Colab compute units** (`G4`, `A100`, `L4`, `T4`, `H100`
 ```bash
 # 1. Install uv & official google-colab-cli (inside WSL 2 on Windows, or Terminal on macOS/Linux)
 curl -LsSf https://astral.sh/uv/install.sh | sh
-uv tool install google-colab-cli
+# Note: `--with keyrings.alt` ensures OAuth2 tokens persist in headless WSL 2 / Linux
+# environments that do not run a desktop SecretService keyring daemon.
+uv tool install --with keyrings.alt google-colab-cli
+uv tool update-shell
 
-# 2. Authenticate once with your Google account
-colab login
+# 2. Authenticate once with your Google account (first `colab usage` triggers OAuth2 sign-in)
 colab usage
 
 # 3. Optional one-shot live persistence & GPU detection check (~0.1 CU, auto-stops VM)
