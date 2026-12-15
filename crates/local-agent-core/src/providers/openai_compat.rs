@@ -694,15 +694,39 @@ impl LlmProvider for OpenAiCompatProvider {
 
                         if let Some(tc_deltas) = delta.get("tool_calls").and_then(Value::as_array) {
                             for tcd in tc_deltas {
-                                let idx = tcd.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                                let explicit_idx = tcd.get("index").and_then(Value::as_u64).map(|v| v as usize);
+                                let incoming_id = tcd
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty());
+
+                                let idx = match explicit_idx {
+                                    Some(i) => i,
+                                    None => {
+                                        if let Some(id_str) = incoming_id {
+                                            partial_calls
+                                                .iter()
+                                                .find_map(|(&k, v)| (v.id == id_str).then_some(k))
+                                                .unwrap_or_else(|| {
+                                                    if partial_calls.is_empty() {
+                                                        0
+                                                    } else {
+                                                        partial_calls.keys().next_back().map(|k| k + 1).unwrap_or(0)
+                                                    }
+                                                })
+                                        } else {
+                                            partial_calls.keys().next_back().copied().unwrap_or(0)
+                                        }
+                                    }
+                                };
+
                                 let entry = partial_calls.entry(idx).or_insert_with(|| PartialToolCall {
                                     id: format!("call_{}", &Uuid::new_v4().simple().to_string()[..8]),
                                     name: String::new(),
                                     arguments: String::new(),
                                 });
-                                if let Some(id_str) = tcd.get("id").and_then(Value::as_str)
-                                    && !id_str.is_empty()
-                                {
+                                if let Some(id_str) = incoming_id {
                                     entry.id = id_str.to_string();
                                 }
                                 if let Some(fn_delta) = tcd.get("function") {
@@ -1043,5 +1067,40 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].function.name, "list_dir");
         assert_eq!(calls[0].function.arguments, "{\"path\":\".\"}");
+    }
+
+    #[tokio::test]
+    async fn separates_parallel_tool_calls_when_index_is_omitted() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_a\",\"type\":\"function\",\"function\":{\"name\":\"list_dir\",\"arguments\":\"{\\\"path\\\":\\\".\\\"}\"}}]}}]}\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"call_b\",\"type\":\"function\",\"function\":{\"name\":\"stat_file\",\"arguments\":\"{\\\"path\\\":\\\"Cargo.toml\\\"}\"}}]}}]}\n",
+            "data: [DONE]\n"
+        );
+        let app = Router::new().route(
+            "/inference/v1/chat/completions",
+            post(move || async move { ([(CONTENT_TYPE, "text/event-stream")], Body::from(sse)) }),
+        );
+        let url = spawn_mock_server(app).await;
+        let mut cfg = AppConfig::default();
+        cfg.set_provider_url(ProviderKind::OpenaiCompatible, &url);
+        let prov = OpenAiCompatProvider::from_config(&cfg, OpenAiPreset::OpenAiCompatible);
+
+        let chunks: Vec<ProviderChunk> = prov
+            .chat_stream(ChatRequest::new(vec![ChatMessage::user("check")]), CancellationToken::new())
+            .collect()
+            .await;
+
+        let calls: Vec<ToolCall> = chunks
+            .into_iter()
+            .filter_map(|c| match c {
+                ProviderChunk::ToolCall { tool_call } => Some(tool_call),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "call_a");
+        assert_eq!(calls[0].function.name, "list_dir");
+        assert_eq!(calls[1].id, "call_b");
+        assert_eq!(calls[1].function.name, "stat_file");
     }
 }

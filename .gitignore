@@ -17,3 +17,7 @@ config.toml
 output/
 logs/
 data/
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc

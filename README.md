@@ -189,6 +189,7 @@ cargo run -p local-agent-cli
 ---
 
 ## More Docs & License
+- [`tools/colab-bridge/README.md`](tools/colab-bridge/README.md) — Optional Google Colab GPU bridge (`G4` / `A100` / `L4` / `T4`) via official `google-colab-cli`
 - [`PROGRESS.md`](PROGRESS.md) — Stage-by-stage build & verification log
 - [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md) — Architecture blueprint & design decisions
 - Licensed under [MIT](LICENSE)

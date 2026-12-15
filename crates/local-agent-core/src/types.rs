@@ -91,9 +91,12 @@ impl ProviderKind {
             Self::OpenaiCompatible => &["local-model"],
             Self::Ollama => &[],
             Self::Gemini => &[
-                "gemini-2.5-flash",
-                "gemini-2.5-pro",
-                "gemini-2.5-flash-lite",
+                "gemini-4-neon",
+                "gemini-4-hydrogen",
+                "gemini-4-argon",
+                "gemini-4-carbon",
+                "gemini-3.8-flash",
+                "gemini-3.5-flash-lite",
             ],
         }
     }
@@ -198,6 +201,8 @@ pub struct ToolCall {
     #[serde(rename = "type")]
     pub call_type: String,
     pub function: ToolFunctionCall,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thought_signature: Option<String>,
 }
 
 impl ToolCall {
@@ -209,6 +214,7 @@ impl ToolCall {
                 name: name.into(),
                 arguments: arguments.into(),
             },
+            thought_signature: None,
         }
     }
 }

@@ -197,7 +197,7 @@ impl Default for ProvidersConfig {
             gemini: ProviderSettings {
                 url: DEFAULT_GEMINI_URL.to_string(),
                 api_key: String::new(),
-                model: "gemini-2.5-flash".to_string(),
+                model: "gemini-3.8-flash".to_string(),
                 recent_models: Vec::new(),
                 context_window: Some(131_072),
                 site_url: None,
@@ -472,7 +472,7 @@ pub fn default_model_for(kind: ProviderKind) -> &'static str {
         ProviderKind::Openrouter => "openrouter/auto",
         ProviderKind::OpenaiCompatible => "local-model",
         ProviderKind::Ollama => "gemma4-e4b-64k:latest",
-        ProviderKind::Gemini => "gemini-2.5-flash",
+        ProviderKind::Gemini => "gemini-3.8-flash",
     }
 }
 
