@@ -195,7 +195,7 @@ async fn main() {
     }
 
     let log_dir = cfg.resolved_log_dir();
-    let engine = match AgentEngine::new(cfg.clone(), None, None, true) {
+    let engine = match AgentEngine::new(cfg.clone(), None, None, false) {
         Ok(e) => e,
         Err(err) => {
             eprintln!("Failed to initialize AgentEngine: {err}");

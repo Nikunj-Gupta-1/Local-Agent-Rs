@@ -328,6 +328,38 @@ pub fn parse_gemini_grounding(body: &Value, max_results: usize) -> (String, Vec<
         .trim()
         .to_string();
 
+    // Map groundingSupports text segments back onto each groundingChunk index so citations
+    // carry real grounded snippets instead of empty strings.
+    let mut chunk_snippets: std::collections::HashMap<usize, Vec<String>> =
+        std::collections::HashMap::new();
+    if let Some(supports) = cand0
+        .and_then(|c| c.get("groundingMetadata"))
+        .and_then(|gm| gm.get("groundingSupports"))
+        .and_then(Value::as_array)
+    {
+        for sup in supports {
+            let seg_text = sup
+                .get("segment")
+                .and_then(|s| s.get("text"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if seg_text.is_empty() {
+                continue;
+            }
+            if let Some(indices) = sup.get("groundingChunkIndices").and_then(Value::as_array) {
+                for idx_val in indices {
+                    if let Some(idx) = idx_val.as_u64().map(|v| v as usize) {
+                        let list = chunk_snippets.entry(idx).or_default();
+                        if list.len() < 2 {
+                            list.push(seg_text.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut results = Vec::new();
     let mut seen = HashSet::new();
     if let Some(chunks) = cand0
@@ -335,7 +367,7 @@ pub fn parse_gemini_grounding(body: &Value, max_results: usize) -> (String, Vec<
         .and_then(|gm| gm.get("groundingChunks"))
         .and_then(Value::as_array)
     {
-        for ch in chunks {
+        for (idx, ch) in chunks.iter().enumerate() {
             if let Some(web) = ch.get("web") {
                 let url = web.get("uri").and_then(Value::as_str).unwrap_or("").trim();
                 let title = web
@@ -344,10 +376,14 @@ pub fn parse_gemini_grounding(body: &Value, max_results: usize) -> (String, Vec<
                     .unwrap_or(url)
                     .trim();
                 if !url.is_empty() && seen.insert(url.to_string()) {
+                    let snippet = chunk_snippets
+                        .get(&idx)
+                        .map(|parts| parts.join(" … "))
+                        .unwrap_or_default();
                     results.push(json!({
                         "title": title,
                         "url": url,
-                        "snippet": "",
+                        "snippet": snippet,
                     }));
                     if results.len() >= max_results {
                         break;
@@ -371,8 +407,8 @@ async fn search_duckduckgo(
         let mut last = DDG_LAST_CALL.lock().await;
         if let Some(prev) = *last {
             let elapsed = prev.elapsed();
-            if elapsed < Duration::from_millis(900) {
-                let wait = Duration::from_millis(900) - elapsed;
+            if elapsed < Duration::from_millis(1500) {
+                let wait = Duration::from_millis(1500) - elapsed;
                 tokio::select! {
                     _ = cancel.cancelled() => {
                         return json!({"ok": false, "cancelled": true, "error": "Web search cancelled."});
@@ -386,12 +422,17 @@ async fn search_duckduckgo(
 
     let client = build_web_client(timeout_secs, true);
 
-    // 1. Primary: html.duckduckgo.com
-    let mut html_url = Url::parse("https://html.duckduckgo.com/html/").expect("valid ddg html url");
-    html_url.query_pairs_mut().append_pair("q", query);
+    // 1. Primary: html.duckduckgo.com via form POST + browser Referer/Origin (less prone to HTTP 202)
     let res1 = tokio::select! {
         _ = cancel.cancelled() => return json!({"ok": false, "cancelled": true, "error": "Web search cancelled."}),
-        r = client.get(html_url).header(ACCEPT, "text/html").send() => r,
+        r = client
+            .post("https://html.duckduckgo.com/html/")
+            .header(ACCEPT, "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("Origin", "https://html.duckduckgo.com")
+            .header("Referer", "https://html.duckduckgo.com/")
+            .form(&[("q", query), ("b", ""), ("kl", "")])
+            .send() => r,
     };
 
     if let Ok(resp) = res1
@@ -502,7 +543,7 @@ async fn search_searxng(
         Err(err) => json!({
             "ok": false,
             "backend": "searxng",
-            "error": format!("Cannot reach SearXNG/RustXNG at {base}: {err}"),
+            "error": format!("Cannot reach SearXNG/RustXNG at {base} (SearXNG is a separate self-hosted server that must be running on that port, or switch Web Search backend in Settings to Gemini Google Grounding / DuckDuckGo): {err}"),
         }),
     }
 }
@@ -524,8 +565,10 @@ async fn search_gemini_grounding(
             "error": "Gemini API key is not configured. Save your Gemini key in Settings or switch Web Search backend to DuckDuckGo.",
         });
     }
-    let model = if model_name.trim().is_empty() {
-        "gemini-2.5-flash"
+    let model = if model_name.trim().is_empty()
+        || model_name.trim().eq_ignore_ascii_case("gemini-2.5-flash")
+    {
+        "gemini-3.5-flash-lite"
     } else {
         model_name.trim()
     };
@@ -538,19 +581,20 @@ async fn search_gemini_grounding(
         headers.insert("x-goog-api-key", val);
     }
 
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     let payload = json!({
         "contents": [{
             "role": "user",
             "parts": [{
                 "text": format!(
-                    "Search the web and provide a concise, factual, up-to-date summary answering: {query}"
+                    "Today's date is {today}. Search the web and provide a detailed, factual, up-to-date summary with specific dates, version numbers, and key details answering: {query}"
                 )
             }]
         }],
         "tools": [{ "google_search": {} }],
         "generationConfig": {
             "temperature": 0.1,
-            "maxOutputTokens": 1024
+            "maxOutputTokens": 2048
         }
     });
 
@@ -621,7 +665,31 @@ pub async fn web_search(
 
     match cfg.backend {
         WebSearchBackend::DuckDuckGo => {
-            search_duckduckgo(trimmed, max_results, cfg.fetch_timeout_secs, cancel).await
+            let ddg_res = search_duckduckgo(trimmed, max_results, cfg.fetch_timeout_secs, cancel).await;
+            // If DuckDuckGo is rate-limited/challenged and a Gemini API key is configured,
+            // fall back automatically to Gemini Google Grounding so research never stalls.
+            if ddg_res.get("ok").and_then(Value::as_bool) != Some(true)
+                && ddg_res.get("cancelled").and_then(Value::as_bool) != Some(true)
+                && !gemini_api_key.trim().is_empty()
+            {
+                let mut fb = search_gemini_grounding(
+                    trimmed,
+                    max_results,
+                    &cfg.gemini_grounding_model,
+                    gemini_api_key,
+                    None,
+                    cfg.fetch_timeout_secs,
+                    cancel,
+                )
+                .await;
+                if fb.get("ok").and_then(Value::as_bool) == Some(true) {
+                    if let Some(obj) = fb.as_object_mut() {
+                        obj.insert("fallback_from".to_string(), json!("duck_duck_go"));
+                    }
+                    return fb;
+                }
+            }
+            ddg_res
         }
         WebSearchBackend::Searxng => {
             search_searxng(
@@ -1027,13 +1095,17 @@ mod tests {
                 }),
             )
             .route(
-                "/models/gemini-2.5-flash:generateContent",
+                "/models/gemini-3.5-flash-lite:generateContent",
                 post(|| async {
                     axum::Json(json!({
                         "candidates": [{
                             "content": {"parts": [{"text": "Grounded answer"}]},
                             "groundingMetadata": {
-                                "groundingChunks": [{"web": {"uri": "https://example.org", "title": "Example Org"}}]
+                                "groundingChunks": [{"web": {"uri": "https://example.org", "title": "Example Org"}}],
+                                "groundingSupports": [{
+                                    "segment": {"text": "Grounded snippet text"},
+                                    "groundingChunkIndices": [0]
+                                }]
                             }
                         }]
                     }))

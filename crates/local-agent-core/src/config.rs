@@ -168,7 +168,7 @@ impl Default for WebConfig {
             enabled: true,
             backend: WebSearchBackend::DuckDuckGo,
             searxng_url: "http://127.0.0.1:8888".to_string(),
-            gemini_grounding_model: "gemini-2.5-flash".to_string(),
+            gemini_grounding_model: "gemini-3.5-flash-lite".to_string(),
             max_results: 6,
             fetch_timeout_secs: 20,
             max_fetch_chars: 12_000,
@@ -387,6 +387,15 @@ impl AppConfig {
         let mut cfg: AppConfig = toml::from_str(&raw)?;
         if !has_explicit_assistant_mode && cfg.agents.classifier_mode == ClassifierMode::AlwaysPlan {
             cfg.assistant_mode = AssistantMode::Deep;
+        }
+        // Auto-migrate discontinued gemini-2.5-flash grounding default to gemini-3.5-flash-lite
+        if cfg
+            .web
+            .gemini_grounding_model
+            .trim()
+            .eq_ignore_ascii_case("gemini-2.5-flash")
+        {
+            cfg.web.gemini_grounding_model = "gemini-3.5-flash-lite".to_string();
         }
         cfg.normalize_all_urls();
         Ok(cfg)

@@ -91,7 +91,7 @@ impl ProviderKind {
                 "openrouter/auto",
                 "anthropic/claude-sonnet-4",
                 "openai/gpt-4o-mini",
-                "google/gemini-2.5-flash",
+                "google/gemini-3.5-flash-lite",
                 "deepseek/deepseek-chat-v3-0324",
             ],
             Self::OpenaiCompatible => &["local-model"],

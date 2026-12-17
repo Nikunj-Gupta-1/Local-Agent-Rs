@@ -10,7 +10,7 @@ pub async fn get_memory_context(
     max_chars: usize,
 ) -> (String, Vec<MemoryItem>) {
     let Ok(memories) = store
-        .query_memories(query, Some(project_path), top_k, 0.25)
+        .query_memories(query, Some(project_path), top_k, 0.48)
         .await
     else {
         return (String::new(), Vec::new());
@@ -20,9 +20,9 @@ pub async fn get_memory_context(
     }
 
     let mut lines = vec![
-        "## Relevant Past Memories & Knowledge Base (Cite IDs like [MEM-xxxxxxxx] when referencing)"
+        "## Optional Background Notes from Past Sessions (IGNORE completely if unrelated to the current user request)"
             .to_string(),
-        "The following verified records were retrieved from local SQLite FTS5+Vector RAG memory:"
+        "Only reference these if they directly relate to what the user is asking right now:"
             .to_string(),
     ];
 

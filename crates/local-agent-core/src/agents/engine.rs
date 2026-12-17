@@ -1106,17 +1106,19 @@ impl RunTaskContext {
         let os_platform = "Linux";
 
         let catalog = self.skills.build_static_catalog(&self.cfg.skills);
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
         let template = match mode {
             AssistantMode::Light => &self.light_system_prompt,
             AssistantMode::Deep => &self.deep_system_prompt,
         };
-        template
+        let rendered = template
             .replace("{os_platform}", os_platform)
             .replace(
                 "{workspace_roots_list}",
                 if roots_block.is_empty() { "- ." } else { &roots_block },
             )
-            .replace("{skills_catalog}", &catalog)
+            .replace("{skills_catalog}", &catalog);
+        format!("Current date: {today}\n\n{rendered}")
     }
 
     /// Dynamic tail `<working_memory>` block injected right before the active turn/subtask

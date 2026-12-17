@@ -153,6 +153,7 @@ export function SettingsModal({
   const [webTestResult, setWebTestResult] = useState<{
     ok: boolean;
     message: string;
+    answer?: string;
     snippets: string[];
   } | null>(null);
   const [saving, setSaving] = useState(false);
@@ -236,10 +237,11 @@ export function SettingsModal({
         const ms = res.latency_ms != null ? ` (${res.latency_ms}ms)` : '';
         const snippets = (res.results ?? [])
           .slice(0, 3)
-          .map((r) => `${r.title} — ${r.url}`);
+          .map((r) => `${r.title}${r.snippet ? `: ${r.snippet.slice(0, 90)}` : ''} — ${r.url}`);
         setWebTestResult({
           ok: true,
-          message: `Connected via ${res.backend ?? draft.web.backend}: ${count} result(s)${ms}`,
+          message: `Connected via ${res.backend ?? draft.web.backend}: ${count} source(s)${ms}`,
+          answer: res.answer ? res.answer.slice(0, 420) : undefined,
           snippets,
         });
       }
@@ -663,6 +665,12 @@ export function SettingsModal({
                 }`}
               >
                 <div className="font-medium">{webTestResult.message}</div>
+                {webTestResult.answer && (
+                  <div className="text-[11px] opacity-90 whitespace-pre-wrap border-t border-emerald-500/20 pt-1.5 mt-1">
+                    {webTestResult.answer}
+                    {webTestResult.answer.length >= 420 ? '…' : ''}
+                  </div>
+                )}
                 {webTestResult.snippets.map((s, idx) => (
                   <div key={idx} className="text-[11px] font-mono truncate opacity-90">
                     • {s}
@@ -705,8 +713,8 @@ export function SettingsModal({
               </div>
 
               {draft.web.backend === 'searxng' && (
-                <div className="sm:col-span-2">
-                  <label className="block font-medium text-slate-500 mb-1">
+                <div className="sm:col-span-2 space-y-1">
+                  <label className="block font-medium text-slate-500">
                     SearXNG / RustXNG Base URL
                   </label>
                   <input
@@ -717,6 +725,9 @@ export function SettingsModal({
                     placeholder="http://127.0.0.1:8888"
                     className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono"
                   />
+                  <p className="text-[11px] text-slate-500">
+                    Requires a separate self-hosted SearXNG or RustXNG instance running at that URL (e.g. Docker on port 8888) with `format=json` enabled.
+                  </p>
                 </div>
               )}
 
@@ -733,11 +744,11 @@ export function SettingsModal({
                         web: { ...p.web, gemini_grounding_model: e.target.value },
                       }))
                     }
-                    placeholder="gemini-2.5-flash"
+                    placeholder="gemini-3.5-flash-lite"
                     className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono"
                   />
                   <p className="text-[11px] text-slate-500">
-                    Powered by Google Search Grounding using your saved Gemini API key (or `GEMINI_API_KEY`).
+                    Powered by Google Search Grounding (5,000 free queries/mo) using your saved Gemini API key (or `GEMINI_API_KEY`).
                   </p>
                 </div>
               )}

@@ -145,7 +145,7 @@ pub async fn run_daemon(args: DaemonArgs, headless_service: bool) {
         }
     });
 
-    let engine = match AgentEngine::new(cfg, None, None, true) {
+    let engine = match AgentEngine::new(cfg, None, None, false) {
         Ok(e) => Arc::new(e),
         Err(err) => {
             log_line(

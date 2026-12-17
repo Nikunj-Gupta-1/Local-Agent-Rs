@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 const CRITIC_PROMPT: &str = "\
 You are CriticAgent in a general-purpose multi-agent assistant (reviewing ExecutorAgent's work).
+Current date: {current_date}
 Judge objectively whether ExecutorAgent genuinely and completely satisfied the target task based on observed evidence.
 
 Original User Request:
@@ -27,6 +28,7 @@ ExecutorAgent Output & Observed Tool Evidence:
 ---
 
 Verification rules:
+- Evaluate ONLY against the Original User Request and Target Task above. Ignore any unrelated historical notes, memories, or workspace files that the user did not ask about in this request.
 - You have read-only inspection tools (stat_file, read_file, read_file_lines, list_dir, search_in_files) to inspect created/edited files and verify actual content and `word_count`.
 - Mark satisfied=false if:
   1. Any created file contains placeholders, stubs, `TODO`, `[insert ...]`, or outlines when full content was requested.
@@ -208,7 +210,9 @@ impl CriticAgent {
             summary_parts.join("\n\n").chars().take(3_200).collect()
         };
 
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
         let user_prompt = CRITIC_PROMPT
+            .replace("{current_date}", &today)
             .replace(
                 "{original_request}",
                 if original_request.trim().is_empty() {
