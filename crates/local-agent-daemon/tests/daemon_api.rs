@@ -341,7 +341,14 @@ async fn daemon_crud_routes_config_sessions_workspace_memory_and_interrupt() {
         .json()
         .await
         .unwrap();
-    assert_eq!(listed["active_session_id"], sid);
+    assert!(
+        listed["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == sid),
+        "newly created session must appear in /v1/sessions list"
+    );
 
     let rename_res = client
         .patch(format!("{}/v1/sessions/{sid}", srv.base_url))
@@ -653,4 +660,220 @@ async fn daemon_serve_mode_cookie_auth_server_info_browse_and_static_web() {
         .await
         .unwrap();
     assert_eq!(new_ok.status(), 200);
+}
+
+#[tokio::test]
+async fn v15_multi_session_isolation_local_lock_409_csrf_and_skills_api() {
+    let srv = spawn_test_daemon().await;
+    let client = Client::new();
+
+    // Create two separate workspace folders to prove per-session workspace isolation
+    let ws_a = srv._tempdir.path().join("project_alpha");
+    let ws_b = srv._tempdir.path().join("project_beta");
+    std::fs::create_dir_all(&ws_a).unwrap();
+    std::fs::create_dir_all(&ws_b).unwrap();
+    std::fs::write(ws_a.join("alpha.txt"), "alpha content").unwrap();
+    std::fs::write(ws_b.join("beta.txt"), "beta content").unwrap();
+
+    // Create Session A & Session B
+    let sess_a: Value = client
+        .post(format!("{}/v1/sessions", srv.base_url))
+        .bearer_auth(&srv.token)
+        .json(&json!({ "title": "Session Alpha" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid_a = sess_a["id"].as_str().unwrap().to_string();
+
+    let sess_b: Value = client
+        .post(format!("{}/v1/sessions", srv.base_url))
+        .bearer_auth(&srv.token)
+        .json(&json!({ "title": "Session Beta" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sid_b = sess_b["id"].as_str().unwrap().to_string();
+
+    // Assign independent workspaces to Session A and Session B
+    let patch_a = client
+        .patch(format!("{}/v1/sessions/{sid_a}/settings", srv.base_url))
+        .bearer_auth(&srv.token)
+        .json(&json!({ "workspace_root": ws_a.to_string_lossy() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_a.status(), 200);
+
+    let patch_b = client
+        .patch(format!("{}/v1/sessions/{sid_b}/settings", srv.base_url))
+        .bearer_auth(&srv.token)
+        .json(&json!({ "workspace_root": ws_b.to_string_lossy() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_b.status(), 200);
+
+    // Verify each session's workspace tree is completely isolated
+    let tree_a: Value = client
+        .get(format!("{}/v1/workspace/tree?session_id={sid_a}", srv.base_url))
+        .bearer_auth(&srv.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(tree_a["nodes"].as_array().unwrap().iter().any(|n| n["name"] == "alpha.txt"));
+    assert!(!tree_a["nodes"].as_array().unwrap().iter().any(|n| n["name"] == "beta.txt"));
+
+    let tree_b: Value = client
+        .get(format!("{}/v1/workspace/tree?session_id={sid_b}", srv.base_url))
+        .bearer_auth(&srv.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(tree_b["nodes"].as_array().unwrap().iter().any(|n| n["name"] == "beta.txt"));
+    assert!(!tree_b["nodes"].as_array().unwrap().iter().any(|n| n["name"] == "alpha.txt"));
+
+    // Start a slow local-model run on Session A -> acquires LocalGpuLock
+    let run_a_resp = client
+        .post(format!("{}/v1/runs", srv.base_url))
+        .bearer_auth(&srv.token)
+        .json(&json!({
+            "prompt": "SLOW_INTERRUPT_TEST",
+            "session_id": sid_a,
+            "client_id": "laptop_tab"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(run_a_resp.status(), 200);
+
+    // Session B trying to start a local-model run must get HTTP 409 Conflict (`local_model_busy`)
+    let conflict_resp = client
+        .post(format!("{}/v1/runs", srv.base_url))
+        .bearer_auth(&srv.token)
+        .json(&json!({
+            "prompt": "Hello from Session B",
+            "session_id": sid_b,
+            "client_id": "phone_tab"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict_resp.status(), 409);
+    let conflict_json: Value = conflict_resp.json().await.unwrap();
+    assert_eq!(conflict_json["code"], "local_model_busy");
+    assert_eq!(conflict_json["lock"]["session_id"], sid_a);
+
+    // Switch ONLY Session B to a Cloud provider (Gemini) -> runs concurrently (HTTP 200) without touching Session A!
+    let switch_b = client
+        .patch(format!("{}/v1/sessions/{sid_b}/settings", srv.base_url))
+        .bearer_auth(&srv.token)
+        .json(&json!({ "provider": "gemini" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(switch_b.status(), 200);
+
+    // Set safety auto so Session B finishes immediately
+    let _ = client
+        .patch(format!("{}/v1/config", srv.base_url))
+        .bearer_auth(&srv.token)
+        .json(&json!({ "safety_mode": "auto" }))
+        .send()
+        .await
+        .unwrap();
+
+    let run_b_resp = client
+        .post(format!("{}/v1/runs", srv.base_url))
+        .bearer_auth(&srv.token)
+        .json(&json!({
+            "prompt": "Write beta note",
+            "session_id": sid_b,
+            "client_id": "phone_tab"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(run_b_resp.status(), 200);
+    let run_b_text = run_b_resp.text().await.unwrap();
+    assert!(run_b_text.contains("\"complete\""));
+    // Verify Session B wrote inside ws_b (not ws_a!)
+    assert!(ws_b.join("notes/hello.txt").exists());
+    assert!(!ws_a.join("notes/hello.txt").exists());
+
+    // Presence endpoint reports Session A holding the local lock; Force Stop releases it
+    let pres: Value = client
+        .get(format!("{}/v1/presence", srv.base_url))
+        .bearer_auth(&srv.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pres["presence"]["local_lock"]["session_id"], sid_a);
+
+    let force_stop: Value = client
+        .post(format!("{}/v1/local-lock/force-stop", srv.base_url))
+        .bearer_auth(&srv.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(force_stop["ok"], true);
+    assert_eq!(force_stop["stopped_session_id"], sid_a);
+    let _ = run_a_resp.text().await;
+
+    // Cross-site CSRF check: mutating request with Sec-Fetch-Site: cross-site must be rejected (403)
+    let csrf_resp = client
+        .post(format!("{}/v1/local-lock/release", srv.base_url))
+        .header("cookie", format!("local_agent_session={}", srv.token))
+        .header("sec-fetch-site", "cross-site")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf_resp.status(), 403);
+
+    // Skills API lists the 4 built-in skills and toggles one cleanly
+    let skills: Value = client
+        .get(format!("{}/v1/skills", srv.base_url))
+        .bearer_auth(&srv.token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let arr = skills["skills"].as_array().unwrap();
+    assert!(arr.len() >= 4, "Expected at least 4 built-in skills");
+    assert!(arr.iter().any(|s| s["name"] == "long-form-writer" && s["enabled"] == true));
+
+    let toggled: Value = client
+        .patch(format!("{}/v1/skills/long-form-writer", srv.base_url))
+        .bearer_auth(&srv.token)
+        .json(&json!({ "enabled": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(toggled["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["name"] == "long-form-writer" && s["enabled"] == false));
 }

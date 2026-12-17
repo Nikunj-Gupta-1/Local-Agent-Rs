@@ -165,8 +165,10 @@ impl GeminiProvider {
                         parts.push(json!({"text": msg.content}));
                     }
                     for tc in &msg.tool_calls {
-                        let args_val: Value = serde_json::from_str(&tc.function.arguments)
-                            .unwrap_or_else(|_| json!({}));
+                        let args_val: Value = serde_json::from_str::<Value>(&tc.function.arguments)
+                            .ok()
+                            .filter(Value::is_object)
+                            .unwrap_or_else(|| json!({}));
                         let mut part = json!({
                             "functionCall": {
                                 "name": tc.function.name,
@@ -401,8 +403,9 @@ impl LlmProvider for GeminiProvider {
             let mut use_thinking_cfg = !self.thinking_config_rejected.load(Ordering::Relaxed);
             let max_attempts = 1 + self.overload_max_retries;
             let mut retry_delay = self.overload_retry_delay_secs.max(0.0);
+            let mut attempt = 0usize;
 
-            for attempt in 0..max_attempts {
+            while attempt < max_attempts {
                 if cancel.is_cancelled() {
                     return;
                 }
@@ -487,6 +490,7 @@ impl LlmProvider for GeminiProvider {
                             }
                             retry_delay = (retry_delay * 2.0).min(10.0);
                         }
+                        attempt += 1;
                         continue;
                     }
 
@@ -504,6 +508,7 @@ impl LlmProvider for GeminiProvider {
                 let mut full_content = String::new();
                 let mut full_thinking = String::new();
                 let mut tool_calls: Vec<ToolCall> = Vec::new();
+                let mut finish_reason: Option<String> = None;
                 let mut first_token_at: Option<Instant> = None;
                 let mut emitted_chars = 0usize;
 
@@ -513,20 +518,26 @@ impl LlmProvider for GeminiProvider {
                         item = tokio::time::timeout(self.read_timeout, byte_stream.next()) => item,
                     };
 
-                    let bytes = match next_item {
-                        Ok(Some(Ok(b))) => b,
+                    let (lines, is_eof_tail): (Vec<String>, bool) = match next_item {
+                        Ok(Some(Ok(b))) => (line_buf.push_bytes(&b), false),
                         Ok(Some(Err(err))) => {
                             yield ProviderChunk::Error { error: format!("Gemini stream error: {err}") };
                             return;
                         }
-                        Ok(None) => break,
+                        Ok(None) => {
+                            let tail = line_buf.finish().into_iter().collect::<Vec<_>>();
+                            if tail.is_empty() {
+                                break;
+                            }
+                            (tail, true)
+                        }
                         Err(_) => {
                             yield ProviderChunk::Error { error: "Gemini timed out mid-stream.".into() };
                             return;
                         }
                     };
 
-                    for line in line_buf.push_bytes(&bytes) {
+                    for line in lines {
                         let trimmed = line.trim();
                         let Some(data_raw) = trimmed.strip_prefix("data:") else {
                             continue;
@@ -535,11 +546,50 @@ impl LlmProvider for GeminiProvider {
                             continue;
                         };
 
-                        let Some(parts) = chunk
+                        if let Some(err_obj) = chunk.get("error").filter(|v| !v.is_null()) {
+                            let msg = err_obj
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .map(String::from)
+                                .unwrap_or_else(|| err_obj.to_string());
+                            yield ProviderChunk::Error {
+                                error: format!("Gemini stream error: {msg}"),
+                            };
+                            return;
+                        }
+
+                        if let Some(block) = chunk
+                            .get("promptFeedback")
+                            .and_then(|pf| pf.get("blockReason"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            yield ProviderChunk::Error {
+                                error: format!("Gemini blocked prompt: {block}"),
+                            };
+                            return;
+                        }
+
+                        let Some(cand0) = chunk
                             .get("candidates")
                             .and_then(Value::as_array)
                             .and_then(|c| c.first())
-                            .and_then(|c| c.get("content"))
+                        else {
+                            continue;
+                        };
+
+                        if let Some(fr) = cand0.get("finishReason").and_then(Value::as_str)
+                            && !fr.is_empty()
+                        {
+                            finish_reason = Some(match fr {
+                                "MAX_TOKENS" => "length".to_string(),
+                                "STOP" => "stop".to_string(),
+                                other => other.to_ascii_lowercase(),
+                            });
+                        }
+
+                        let Some(parts) = cand0
+                            .get("content")
                             .and_then(|c| c.get("parts"))
                             .and_then(Value::as_array)
                         else {
@@ -584,6 +634,9 @@ impl LlmProvider for GeminiProvider {
                             }
                         }
                     }
+                    if is_eof_tail {
+                        break;
+                    }
                 }
 
                 let output_tokens_est = emitted_chars.div_ceil(4);
@@ -601,7 +654,7 @@ impl LlmProvider for GeminiProvider {
                     content: full_content,
                     thinking: full_thinking,
                     tool_calls,
-                    finish_reason: Some("stop".to_string()),
+                    finish_reason: finish_reason.or_else(|| Some("stop".to_string())),
                     ttft_ms,
                     tok_per_sec,
                     output_tokens_est,

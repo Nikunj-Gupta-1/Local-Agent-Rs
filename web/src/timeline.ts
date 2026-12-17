@@ -29,22 +29,66 @@ export function historyToTimeline(history: ChatMessage[]): TimelineItem[] {
 
 /**
  * Seal any open streaming thinking/assistant blocks so chronological order stays exact
- * across multi-tool turns (fixes legacy Python out-of-order text mixing defect).
+ * across multi-tool turns. When `finalizeRun` is true, also resolves stale running ToolCards
+ * and pending HITL cards left behind by an interrupted/aborted run.
  */
-export function sealOpenBlocks(items: TimelineItem[]): TimelineItem[] {
+export function sealOpenBlocks(items: TimelineItem[], finalizeRun = false): TimelineItem[] {
   let changed = false;
   const next = items.map((item) => {
     if ((item.kind === 'assistant' || item.kind === 'thinking') && item.streaming) {
       changed = true;
       return { ...item, streaming: false };
     }
+    if (finalizeRun) {
+      if (item.kind === 'tool' && item.status === 'running') {
+        changed = true;
+        return { ...item, status: 'error' as const };
+      }
+      if (item.kind === 'tool_approval' && item.status === 'pending') {
+        changed = true;
+        return { ...item, status: 'rejected' as const, feedback: 'Run ended before approval.' };
+      }
+      if (item.kind === 'plan_approval' && item.status === 'pending') {
+        changed = true;
+        return { ...item, status: 'rejected' as const, feedback: 'Run ended before approval.' };
+      }
+      if (item.kind === 'ask_user' && item.status === 'pending') {
+        changed = true;
+        return { ...item, status: 'answered' as const, answer: '(cancelled)' };
+      }
+    }
     return item;
   });
   return changed ? next : items;
 }
 
+function lastUserIndex(items: TimelineItem[]): number {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    if (items[i].kind === 'user') return i;
+  }
+  return -1;
+}
+
 export function applyAgentEvent(prev: TimelineItem[], ev: AgentEvent): TimelineItem[] {
   switch (ev.type) {
+    case 'run_start': {
+      // On SSE reconnect/replay, restore the active user prompt bubble if not already appended optimistically
+      const last = prev[prev.length - 1];
+      if (last && last.kind === 'user' && last.content === ev.prompt) {
+        return prev;
+      }
+      if (!ev.prompt.trim()) return prev;
+      return [
+        ...sealOpenBlocks(prev),
+        {
+          id: nextTimelineId('user'),
+          kind: 'user',
+          content: ev.prompt,
+          timestamp: ev.timestamp,
+        },
+      ];
+    }
+
     case 'thinking': {
       const last = prev[prev.length - 1];
       if (last && last.kind === 'thinking' && last.streaming) {
@@ -152,8 +196,10 @@ export function applyAgentEvent(prev: TimelineItem[], ev: AgentEvent): TimelineI
     }
 
     case 'subtask_start': {
-      const next = sealOpenBlocks(prev).map((item) => {
-        if (item.kind === 'plan') {
+      const sealed = sealOpenBlocks(prev);
+      const runStartIdx = lastUserIndex(sealed);
+      const next = sealed.map((item, idx) => {
+        if (idx > runStartIdx && item.kind === 'plan') {
           return {
             ...item,
             subtasks: item.subtasks.map((st) =>
@@ -174,7 +220,9 @@ export function applyAgentEvent(prev: TimelineItem[], ev: AgentEvent): TimelineI
     }
 
     case 'subtask_status_changed': {
-      return prev.map((item) => {
+      const runStartIdx = lastUserIndex(prev);
+      return prev.map((item, idx) => {
+        if (idx <= runStartIdx) return item;
         if (item.kind === 'plan') {
           return {
             ...item,
@@ -289,9 +337,33 @@ export function applyAgentEvent(prev: TimelineItem[], ev: AgentEvent): TimelineI
       ];
     }
 
-    case 'interrupted': {
+    case 'context_compacted': {
       return [
         ...sealOpenBlocks(prev),
+        {
+          id: nextTimelineId('ctx'),
+          kind: 'context_compacted',
+          rollingSummaryChars: ev.rolling_summary_chars,
+          maskedObservations: ev.masked_observations,
+        },
+      ];
+    }
+
+    case 'skill_loaded': {
+      return [
+        ...sealOpenBlocks(prev),
+        {
+          id: nextTimelineId('skill'),
+          kind: 'skill_loaded',
+          name: ev.name,
+          source: ev.source,
+        },
+      ];
+    }
+
+    case 'interrupted': {
+      return [
+        ...sealOpenBlocks(prev, true),
         {
           id: nextTimelineId('int'),
           kind: 'banner',
@@ -303,7 +375,7 @@ export function applyAgentEvent(prev: TimelineItem[], ev: AgentEvent): TimelineI
 
     case 'error': {
       return [
-        ...sealOpenBlocks(prev),
+        ...sealOpenBlocks(prev, true),
         {
           id: nextTimelineId('err'),
           kind: 'banner',
@@ -314,7 +386,7 @@ export function applyAgentEvent(prev: TimelineItem[], ev: AgentEvent): TimelineI
     }
 
     case 'complete': {
-      return sealOpenBlocks(prev);
+      return sealOpenBlocks(prev, true);
     }
 
     default:

@@ -1,10 +1,11 @@
-use crate::context::{compute_safe_max_tokens, fit_messages_to_budget};
+use crate::context::{compute_safe_max_tokens, fit_messages_to_budget_with_offload};
 use crate::providers::{ChatRequest, LlmProvider};
-use crate::tools::{parse_tool_call_args, summarize_tool_result, tools_schema, ToolSubset};
+use crate::tools::{parse_tool_call_args, summarize_tool_result};
 use crate::types::{AgentEvent, ChatMessage, ProviderChunk, Subtask, ToolCall, UsageMetrics};
 use futures_util::StreamExt;
 use serde_json::Value;
 use std::future::Future;
+use std::path::PathBuf;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -24,6 +25,7 @@ pub struct ExecutionReport {
     pub evidence_snippets: Vec<String>,
     pub provider_error: Option<String>,
     pub interrupted: bool,
+    pub masked_observations: usize,
 }
 
 pub struct LoopOptions {
@@ -37,9 +39,12 @@ pub struct LoopOptions {
     pub subtask_id: Option<usize>,
     pub emit_turn_start: bool,
     pub emit_interrupted_event: bool,
+    pub tools: Vec<Value>,
+    pub offload_dir: Option<PathBuf>,
+    pub observation_offload_bytes: usize,
 }
 
-/// Unified execution specialist powering both DIRECT fast-path turns and PLAN subtasks.
+/// Unified execution specialist powering both Light Assistant turns and Deep Mode subtasks.
 pub struct ExecutorAgent {
     pub max_turns_direct: usize,
     pub max_turns_subtask: usize,
@@ -57,8 +62,10 @@ impl ExecutorAgent {
     pub async fn execute_direct<F, Fut, E>(
         &self,
         provider: &dyn LlmProvider,
-        system_prompt: &str,
+        static_system_prompt: &str,
+        tail_working_memory: Option<&str>,
         user_prompt: &str,
+        retry_guidance: Option<&str>,
         prior_conversation: &[ChatMessage],
         opts: LoopOptions,
         event_tx: &mpsc::UnboundedSender<AgentEvent>,
@@ -71,10 +78,30 @@ impl ExecutorAgent {
         Fut: Future<Output = Value>,
         E: FnMut(String),
     {
-        let mut history = Vec::with_capacity(prior_conversation.len() + 2);
-        history.push(ChatMessage::system(system_prompt));
+        // KV-cache-friendly layout:
+        // [0] Static immutable System prompt
+        // [1..k] Sliding window of last 1-2 raw conversation turns
+        // [k+1] Dynamic tail <working_memory> + active user prompt (+ optional Critic retry feedback)
+        let mut history = Vec::with_capacity(prior_conversation.len() + 3);
+        history.push(ChatMessage::system(static_system_prompt));
         history.extend_from_slice(prior_conversation);
-        history.push(ChatMessage::user(user_prompt));
+
+        let mut active_parts = Vec::new();
+        if let Some(mem) = tail_working_memory
+            && !mem.trim().is_empty()
+        {
+            active_parts.push(format!("<working_memory>\n{}\n</working_memory>", mem.trim()));
+        }
+        active_parts.push(user_prompt.to_string());
+        if let Some(guidance) = retry_guidance
+            && !guidance.trim().is_empty()
+        {
+            active_parts.push(format!(
+                "CriticAgent Verification Feedback (MUST fully address this before finishing):\n{}",
+                guidance.trim()
+            ));
+        }
+        history.push(ChatMessage::user(active_parts.join("\n\n")));
 
         self.run_tool_loop(provider, history, opts, event_tx, cancel, run_tool, on_evidence)
             .await
@@ -84,7 +111,9 @@ impl ExecutorAgent {
     pub async fn execute_subtask<F, Fut, E>(
         &self,
         provider: &dyn LlmProvider,
-        system_prompt: &str,
+        static_system_prompt: &str,
+        tail_working_memory: Option<&str>,
+        manual_skill_block: Option<&str>,
         subtask: &Subtask,
         prior_evidence: &[String],
         prior_conversation: &[ChatMessage],
@@ -100,12 +129,24 @@ impl ExecutorAgent {
         Fut: Future<Output = Value>,
         E: FnMut(String),
     {
-        let mut task_lines = vec![
-            "Please complete this sub-task assigned by PlannerAgent:".to_string(),
-            format!("**[{}] {}**", subtask.id, subtask.title),
-            String::new(),
-            subtask.scope.clone(),
-        ];
+        let mut task_lines = Vec::new();
+        if let Some(mem) = tail_working_memory
+            && !mem.trim().is_empty()
+        {
+            task_lines.push(format!("<working_memory>\n{}\n</working_memory>", mem.trim()));
+            task_lines.push(String::new());
+        }
+        if let Some(sb) = manual_skill_block
+            && !sb.trim().is_empty()
+        {
+            task_lines.push(sb.trim().to_string());
+            task_lines.push(String::new());
+        }
+        task_lines.push("Please complete this sub-task assigned by PlannerAgent:".to_string());
+        task_lines.push(format!("**[{}] {}**", subtask.id, subtask.title));
+        task_lines.push(String::new());
+        task_lines.push(subtask.scope.clone());
+
         if !prior_evidence.is_empty() {
             let start = prior_evidence.len().saturating_sub(8);
             task_lines.push(String::new());
@@ -119,12 +160,15 @@ impl ExecutorAgent {
         }
         if !retry_guidance.trim().is_empty() {
             task_lines.push(String::new());
-            task_lines.push("CriticAgent Feedback from Previous Attempt (MUST address this):".to_string());
+            task_lines.push(
+                "CriticAgent Feedback from Previous Attempt(s) (MUST address every item before finishing):"
+                    .to_string(),
+            );
             task_lines.push(retry_guidance.to_string());
         }
 
         let mut history = Vec::with_capacity(prior_conversation.len() + 2);
-        history.push(ChatMessage::system(system_prompt));
+        history.push(ChatMessage::system(static_system_prompt));
         history.extend_from_slice(prior_conversation);
         history.push(ChatMessage::user(task_lines.join("\n")));
 
@@ -148,12 +192,14 @@ impl ExecutorAgent {
         Fut: Future<Output = Value>,
         E: FnMut(String),
     {
-        let all_tools = tools_schema(ToolSubset::All);
+        let all_tools = opts.tools;
         let mut tool_records = Vec::new();
         let mut evidence_snippets = Vec::new();
         let mut last_assistant_text = String::new();
         let mut last_turn_had_tools = false;
         let mut empty_recoveries = 0usize;
+        let mut length_continuations = 0usize;
+        let mut masked_observations = 0usize;
 
         for turn in 0..opts.max_turns {
             if cancel.is_cancelled() {
@@ -169,6 +215,7 @@ impl ExecutorAgent {
                     evidence_snippets,
                     provider_error: None,
                     interrupted: true,
+                    masked_observations,
                 };
             }
 
@@ -176,20 +223,28 @@ impl ExecutorAgent {
                 let _ = event_tx.send(AgentEvent::TurnStart { round: turn + 1 });
             }
 
-            let budget = fit_messages_to_budget(
+            let tools_opt = if all_tools.is_empty() {
+                None
+            } else {
+                Some(all_tools.as_slice())
+            };
+            let budget = fit_messages_to_budget_with_offload(
                 &history,
                 opts.context_window,
-                Some(&all_tools),
+                tools_opt,
                 opts.trigger_pct,
                 opts.target_pct,
                 4,
                 500,
+                opts.offload_dir.as_deref(),
+                opts.observation_offload_bytes,
             );
             history = budget.messages;
             if budget.evicted_count > 0 {
+                masked_observations += budget.evicted_count;
                 let _ = event_tx.send(AgentEvent::Status {
                     message: format!(
-                        "Compacted {} older message(s) to stay within {} (~{} tokens).",
+                        "Masked/compacted {} older observation(s) to stay within {} (~{} tokens).",
                         budget.evicted_count, opts.context_label, budget.estimated_tokens
                     ),
                 });
@@ -215,7 +270,7 @@ impl ExecutorAgent {
 
             let req = ChatRequest {
                 messages: history.clone(),
-                tools: Some(all_tools.clone()),
+                tools: tools_opt.map(|s| s.to_vec()),
                 temperature: 0.7,
                 enable_thinking: opts.enable_thinking,
                 max_tokens: Some(safe_max),
@@ -245,6 +300,7 @@ impl ExecutorAgent {
                         let _ = event_tx.send(AgentEvent::Status { message });
                     }
                     ProviderChunk::Done {
+                        content: done_content,
                         finish_reason: fr,
                         ttft_ms,
                         tok_per_sec,
@@ -252,6 +308,12 @@ impl ExecutorAgent {
                         ..
                     } => {
                         finish_reason = fr;
+                        // Phase 0 fix: sync stripped inline-<tool_call> content or non-streamed text
+                        if (!tool_calls.is_empty() && done_content != current_text)
+                            || (current_text.is_empty() && !done_content.is_empty())
+                        {
+                            current_text = done_content;
+                        }
                         let _ = event_tx.send(AgentEvent::UsageMetrics {
                             metrics: UsageMetrics {
                                 estimated_input_tokens: budget.estimated_tokens,
@@ -273,6 +335,7 @@ impl ExecutorAgent {
                             evidence_snippets,
                             provider_error: Some(error),
                             interrupted: false,
+                            masked_observations,
                         };
                     }
                 }
@@ -291,6 +354,7 @@ impl ExecutorAgent {
                     evidence_snippets,
                     provider_error: None,
                     interrupted: true,
+                    masked_observations,
                 };
             }
 
@@ -340,6 +404,21 @@ impl ExecutorAgent {
 
                     history.push(ChatMessage::tool(tc.id, name, result.to_string()));
                 }
+            } else if finish_reason.as_deref() == Some("length") && length_continuations < 3 {
+                length_continuations += 1;
+                last_turn_had_tools = false;
+                if !accumulated.is_empty() {
+                    history.push(ChatMessage::assistant(accumulated));
+                }
+                let _ = event_tx.send(AgentEvent::Status {
+                    message: format!(
+                        "Model hit output length limit — auto-continuing ({}/3)...",
+                        length_continuations
+                    ),
+                });
+                history.push(ChatMessage::user(
+                    "Your previous response hit the output length limit. Continue cleanly from exactly where you stopped — if writing a long file, append the next chunk using write_file(append=true).",
+                ));
             } else if accumulated.is_empty() && empty_recoveries < 1 {
                 empty_recoveries += 1;
                 last_turn_had_tools = false;
@@ -369,6 +448,23 @@ impl ExecutorAgent {
             }
         }
 
+        if cancel.is_cancelled() {
+            if opts.emit_interrupted_event {
+                let _ = event_tx.send(AgentEvent::Interrupted {
+                    message: "Execution halted by user.".to_string(),
+                });
+            }
+            return ExecutionReport {
+                subtask_id: opts.subtask_id,
+                last_response: last_assistant_text,
+                tool_records,
+                evidence_snippets,
+                provider_error: None,
+                interrupted: true,
+                masked_observations,
+            };
+        }
+
         // Guaranteed final synthesis turn if max_turns exhausted right after tool calls
         if last_turn_had_tools && !cancel.is_cancelled() {
             let prefix = if opts.subtask_id.is_some() {
@@ -386,7 +482,7 @@ impl ExecutorAgent {
             };
             history.push(ChatMessage::user(synth_prompt));
 
-            let budget = fit_messages_to_budget(
+            let budget = fit_messages_to_budget_with_offload(
                 &history,
                 opts.context_window,
                 None,
@@ -394,8 +490,11 @@ impl ExecutorAgent {
                 opts.target_pct,
                 4,
                 500,
+                opts.offload_dir.as_deref(),
+                opts.observation_offload_bytes,
             );
             history = budget.messages;
+            masked_observations += budget.evicted_count;
             let safe_max = compute_safe_max_tokens(
                 budget.estimated_tokens,
                 opts.context_window,
@@ -427,6 +526,11 @@ impl ExecutorAgent {
                     ProviderChunk::Status { message } => {
                         let _ = event_tx.send(AgentEvent::Status { message });
                     }
+                    ProviderChunk::Done { content, .. }
+                        if synth_text.is_empty() && !content.is_empty() =>
+                    {
+                        synth_text = content;
+                    }
                     ProviderChunk::Error { error } => {
                         let _ = event_tx.send(AgentEvent::Error {
                             error: error.clone(),
@@ -438,10 +542,27 @@ impl ExecutorAgent {
                             evidence_snippets,
                             provider_error: Some(error),
                             interrupted: false,
+                            masked_observations,
                         };
                     }
                     _ => {}
                 }
+            }
+            if cancel.is_cancelled() {
+                if opts.emit_interrupted_event {
+                    let _ = event_tx.send(AgentEvent::Interrupted {
+                        message: "Execution halted by user.".to_string(),
+                    });
+                }
+                return ExecutionReport {
+                    subtask_id: opts.subtask_id,
+                    last_response: last_assistant_text,
+                    tool_records,
+                    evidence_snippets,
+                    provider_error: None,
+                    interrupted: true,
+                    masked_observations,
+                };
             }
             let trimmed = synth_text.trim().to_string();
             if !trimmed.is_empty() {
@@ -456,6 +577,7 @@ impl ExecutorAgent {
             evidence_snippets,
             provider_error: None,
             interrupted: cancel.is_cancelled(),
+            masked_observations,
         }
     }
 }

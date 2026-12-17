@@ -41,8 +41,23 @@ fn canonicalize_clean(path: &Path) -> std::io::Result<PathBuf> {
 }
 
 /// Canonicalize an existing path, or canonicalize its nearest existing ancestor and append
-/// remaining normalized components (explicitly rejecting `..` segments in non-existent tails).
+/// remaining normalized components (explicitly rejecting `..` segments and dangling symlink escapes).
 pub fn resolve_canonical(raw_path: &Path, default_base: Option<&Path>) -> Result<PathBuf, GuardError> {
+    resolve_canonical_inner(raw_path, default_base, 0)
+}
+
+fn resolve_canonical_inner(
+    raw_path: &Path,
+    default_base: Option<&Path>,
+    depth: usize,
+) -> Result<PathBuf, GuardError> {
+    if depth > 16 {
+        return Err(GuardError::InvalidTraversal(format!(
+            "Symlink loop detected in '{}'",
+            raw_path.display()
+        )));
+    }
+
     let expanded = expand_tilde(raw_path);
     let candidate = if expanded.is_absolute() {
         expanded
@@ -58,29 +73,49 @@ pub fn resolve_canonical(raw_path: &Path, default_base: Option<&Path>) -> Result
         return Ok(canon);
     }
 
-    // Walk up until we find an existing ancestor to canonicalize, collecting trailing segments.
+    // Walk up using symlink_metadata (does NOT follow symlinks) so dangling symlinks are detected.
     let mut existing = candidate.as_path();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    while !existing.exists() {
-        let Some(name) = existing.file_name() else {
-            break;
-        };
-        tail.push(name.to_os_string());
-        let Some(parent) = existing.parent() else {
-            break;
-        };
-        existing = parent;
+    loop {
+        match std::fs::symlink_metadata(existing) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let link_target = std::fs::read_link(existing).map_err(|_| {
+                        GuardError::InvalidTraversal(raw_path.to_string_lossy().to_string())
+                    })?;
+                    let mut resolved = if link_target.is_absolute() {
+                        link_target
+                    } else {
+                        existing
+                            .parent()
+                            .unwrap_or_else(|| Path::new("."))
+                            .join(link_target)
+                    };
+                    for seg in tail.into_iter().rev() {
+                        resolved.push(seg);
+                    }
+                    return resolve_canonical_inner(&resolved, None, depth + 1);
+                }
+                break;
+            }
+            Err(_) => {
+                let Some(name) = existing.file_name() else {
+                    break;
+                };
+                tail.push(name.to_os_string());
+                let Some(parent) = existing.parent() else {
+                    break;
+                };
+                existing = parent;
+            }
+        }
     }
 
-    // Reject unresolvable parent traversal (`..`) in the raw candidate tail.
-    for comp in candidate.components() {
-        if matches!(comp, Component::ParentDir) {
-            // Normalize lexical components only if canonicalizing the existing prefix resolves cleanly.
-            let normalized = lexical_normalize(&candidate);
-            if let Ok(canon) = canonicalize_clean(&normalized) {
-                return Ok(canon);
-            }
-            return resolve_canonical(&normalized, None);
+    // Normalize lexical `..` segments if present in non-existent candidate tails.
+    if candidate.components().any(|c| matches!(c, Component::ParentDir)) {
+        let normalized = lexical_normalize(&candidate);
+        if normalized != candidate {
+            return resolve_canonical_inner(&normalized, None, depth + 1);
         }
     }
 

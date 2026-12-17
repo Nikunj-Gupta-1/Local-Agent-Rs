@@ -55,7 +55,10 @@ pub fn edit_file_lines(
     create_backup: bool,
 ) -> Result<Value, GuardError> {
     let p = guard_path(path, roots)?;
-    if p.file_name().and_then(|s| s.to_str()) == Some(SCRATCHPAD_NAME) {
+    if p.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(SCRATCHPAD_NAME))
+    {
         return Err(GuardError::InvalidTraversal(
             "Direct edits to scratchpad.md are forbidden; use update_scratchpad instead."
                 .to_string(),

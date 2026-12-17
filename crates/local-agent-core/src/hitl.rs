@@ -42,12 +42,15 @@ impl HitlGate {
         }
     }
 
-    /// Cancel and drop all pending HITL waiters immediately.
+    /// Cancel and drop all pending HITL waiters immediately (returns `None` to waiters,
+    /// avoiding any race with `CancellationToken` or fake rejection feedback).
     pub fn cancel_all(&self) {
         let mut map = self.pending.lock().expect("hitl pending mutex");
-        for (_, tx) in map.drain() {
-            let _ = tx.send(HitlResponse::cancelled());
-        }
+        map.clear();
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.pending.lock().expect("hitl pending mutex").is_empty()
     }
 
     /// Register oneshot channel BEFORE sending `event`, then await user response or cancellation.
@@ -71,6 +74,7 @@ impl HitlGate {
         }
 
         let outcome = tokio::select! {
+            biased;
             _ = cancel.cancelled() => None,
             res = rx => res.ok(),
         };
@@ -83,17 +87,18 @@ impl HitlGate {
     }
 
     /// Determine whether a tool call requires user confirmation under `safety_mode`.
+    /// Mutating tools ALWAYS require approval in `Safe` and `Strict` modes (even if emitted by subagents).
     pub fn tool_needs_approval(
         safety_mode: SafetyMode,
         tool_name: &str,
-        readonly_for_subagent: bool,
+        _readonly_for_subagent: bool,
     ) -> bool {
         if tool_name == "ask_user" {
             return true;
         }
         match safety_mode {
             SafetyMode::Strict => true,
-            SafetyMode::Safe => !readonly_for_subagent && is_mutating_tool(tool_name),
+            SafetyMode::Safe => is_mutating_tool(tool_name),
             SafetyMode::Auto => false,
         }
     }

@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 use local_agent_core::agents::engine::AgentEngine;
 use local_agent_core::config::{expand_tilde, AppConfig};
 use local_agent_core::providers::build_provider;
-use local_agent_core::types::{ContextMode, ProviderKind, SafetyMode};
+use local_agent_core::types::{AssistantMode, ContextMode, ProviderKind, SafetyMode};
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use tokio_util::sync::CancellationToken;
@@ -30,6 +30,9 @@ struct Cli {
     /// Provider endpoint URL override
     #[arg(long, global = true)]
     url: Option<String>,
+    /// Assistant mode (light, deep)
+    #[arg(long, global = true)]
+    assistant: Option<String>,
     /// Context mode (low, normal, high)
     #[arg(long, global = true)]
     mode: Option<String>,
@@ -122,6 +125,11 @@ fn apply_overrides(cfg: &mut AppConfig, cli: &Cli) -> Result<(), String> {
     if let Some(ref model_raw) = cli.model {
         cfg.set_provider_model(active, model_raw, false);
     }
+    if let Some(ref assist_raw) = cli.assistant {
+        let a = AssistantMode::parse_lossy(assist_raw)
+            .ok_or_else(|| format!("Unknown assistant mode '{assist_raw}' (use light or deep)"))?;
+        cfg.assistant_mode = a;
+    }
     if let Some(ref mode_raw) = cli.mode {
         let m = ContextMode::parse_lossy(mode_raw)
             .ok_or_else(|| format!("Unknown context mode '{mode_raw}'"))?;
@@ -161,14 +169,14 @@ async fn main() {
         }
     };
 
-    if let Err(err) = apply_overrides(&mut cfg, &cli) {
-        eprintln!("Invalid CLI option: {err}");
-        std::process::exit(2);
-    }
-
     let is_chat = matches!(cli.command, None | Some(Commands::Chat));
     if is_chat && !config_existed && !cli.no_prompt && std::io::stdin().is_terminal() {
         setup::run_setup_wizard(&mut cfg, &config_path).await;
+    }
+
+    if let Err(err) = apply_overrides(&mut cfg, &cli) {
+        eprintln!("Invalid CLI option: {err}");
+        std::process::exit(2);
     }
 
     if let Some(Commands::TestProvider) = &cli.command {

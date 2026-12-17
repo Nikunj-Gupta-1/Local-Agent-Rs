@@ -1,5 +1,9 @@
 use crate::types::{ChatMessage, ContextMode, Role};
 use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static OBS_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub const EVICT_PLACEHOLDER: &str = "[Tool output evicted to stay within context window. \
 Use read_file_lines or re-run the tool if you need this content again.]";
@@ -36,12 +40,12 @@ impl ContextProfile {
                 max_dir_entries: 60,
                 memory_top_k: 2,
                 memory_max_chars: 800,
-                scratchpad_max_chars: 1_800,
+                scratchpad_max_chars: 2_800,
                 trigger_pct: 0.65,
                 target_pct: 0.48,
                 planner_max_subtasks: 6,
                 planner_discovery_default: false,
-                default_max_output: 2_048,
+                default_max_output: 4_096,
             },
             ContextMode::Normal => Self {
                 mode: ContextMode::Normal,
@@ -53,12 +57,12 @@ impl ContextProfile {
                 max_dir_entries: 120,
                 memory_top_k: 3,
                 memory_max_chars: 1_200,
-                scratchpad_max_chars: 2_800,
+                scratchpad_max_chars: 6_500,
                 trigger_pct: 0.75,
                 target_pct: 0.55,
                 planner_max_subtasks: 12,
                 planner_discovery_default: true,
-                default_max_output: 4_096,
+                default_max_output: 8_192,
             },
             ContextMode::High => Self {
                 mode: ContextMode::High,
@@ -70,12 +74,12 @@ impl ContextProfile {
                 max_dir_entries: 200,
                 memory_top_k: 4,
                 memory_max_chars: 2_000,
-                scratchpad_max_chars: 4_000,
+                scratchpad_max_chars: 12_000,
                 trigger_pct: 0.80,
                 target_pct: 0.60,
                 planner_max_subtasks: 16,
                 planner_discovery_default: true,
-                default_max_output: 8_192,
+                default_max_output: 16_384,
             },
         };
 
@@ -147,20 +151,74 @@ pub struct BudgetResult {
     pub estimated_tokens: usize,
 }
 
-fn compact_tool_message(msg: &ChatMessage) -> ChatMessage {
+fn compact_tool_message(msg: &ChatMessage, offload_dir: Option<&Path>) -> ChatMessage {
     let mut meta = serde_json::Map::new();
     meta.insert("ok".to_string(), serde_json::Value::Bool(true));
     meta.insert("evicted".to_string(), serde_json::Value::Bool(true));
-    meta.insert(
-        "content".to_string(),
-        serde_json::Value::String(EVICT_PLACEHOLDER.to_string()),
-    );
+
+    if let Some(dir) = offload_dir
+        && std::fs::create_dir_all(dir).is_ok()
+    {
+        let seq = OBS_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let ts_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let safe_tool: String = msg
+            .name
+            .as_deref()
+            .unwrap_or("tool")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .take(24)
+            .collect();
+        let file_path = dir.join(format!("obs_{ts_ms}_{seq:04}_{safe_tool}.txt"));
+        if std::fs::write(&file_path, msg.content.as_bytes()).is_ok() {
+            meta.insert("masked".to_string(), serde_json::Value::Bool(true));
+            meta.insert(
+                "artifact_path".to_string(),
+                serde_json::Value::String(file_path.to_string_lossy().to_string()),
+            );
+            meta.insert(
+                "original_bytes".to_string(),
+                serde_json::Value::Number((msg.content.len() as u64).into()),
+            );
+            meta.insert(
+                "content".to_string(),
+                serde_json::Value::String(format!(
+                    "[Observation masked ({} bytes) and saved to {}. Use read_file_lines on artifact_path if you need details back.]",
+                    msg.content.len(),
+                    file_path.to_string_lossy()
+                )),
+            );
+        } else {
+            meta.insert(
+                "content".to_string(),
+                serde_json::Value::String(EVICT_PLACEHOLDER.to_string()),
+            );
+        }
+    } else {
+        meta.insert(
+            "content".to_string(),
+            serde_json::Value::String(EVICT_PLACEHOLDER.to_string()),
+        );
+    }
 
     if let Ok(serde_json::Value::Object(parsed)) = serde_json::from_str::<serde_json::Value>(&msg.content) {
         if let Some(ok_v) = parsed.get("ok") {
             meta.insert("ok".to_string(), ok_v.clone());
         }
-        for key in ["path", "cmd", "query", "total_lines", "total_bytes", "exit_code"] {
+        for key in [
+            "path",
+            "cmd",
+            "query",
+            "url",
+            "total_lines",
+            "total_bytes",
+            "word_count",
+            "total_file_words",
+            "exit_code",
+        ] {
             if let Some(v) = parsed.get(key) {
                 meta.insert(key.to_string(), v.clone());
             }
@@ -216,7 +274,9 @@ fn truncate_tool_message(msg: &ChatMessage, max_chars: usize) -> ChatMessage {
             }
         }
         for text_key in ["content", "stdout", "stderr", "error"] {
-            if let Some(serde_json::Value::String(raw_val)) = parsed.get(text_key) {
+            if let Some(serde_json::Value::String(raw_val)) = parsed.get(text_key)
+                && !raw_val.trim().is_empty()
+            {
                 let inner_limit = max_chars.saturating_sub(notice.len() + 120).max(200);
                 payload.insert(
                     "content".to_string(),
@@ -269,8 +329,56 @@ pub fn fit_messages_to_budget(
     keep_recent: usize,
     min_evict_chars: usize,
 ) -> BudgetResult {
+    fit_messages_to_budget_with_offload(
+        messages,
+        context_window,
+        tools,
+        trigger_pct,
+        target_pct,
+        keep_recent,
+        min_evict_chars,
+        None,
+        0,
+    )
+}
+
+/// 4-pass context budget manager with optional reversible observation masking (disk offload).
+#[allow(clippy::too_many_arguments)]
+pub fn fit_messages_to_budget_with_offload(
+    messages: &[ChatMessage],
+    context_window: usize,
+    tools: Option<&[serde_json::Value]>,
+    trigger_pct: f64,
+    target_pct: f64,
+    keep_recent: usize,
+    min_evict_chars: usize,
+    offload_dir: Option<&Path>,
+    proactive_mask_bytes: usize,
+) -> BudgetResult {
     let ctx = context_window.max(1_024);
     let mut msgs = messages.to_vec();
+    let mut evicted_count = 0usize;
+
+    // Pass 0 (Reversible Observation Masking): proactively offload bulky stale tool outputs
+    // outside the protected recent tail so context stays lean even before hitting trigger_pct.
+    if let Some(dir) = offload_dir
+        && proactive_mask_bytes > 0
+        && msgs.len() > keep_recent.saturating_add(2)
+    {
+        let protected_tail = keep_recent.min(msgs.len().saturating_sub(1)).max(1);
+        let evict_end = msgs.len().saturating_sub(protected_tail).max(1);
+        for msg in msgs.iter_mut().take(evict_end).skip(1) {
+            if msg.role == Role::Tool
+                && msg.content.len() >= proactive_mask_bytes
+                && !msg.content.contains("\"masked\":true")
+                && !msg.content.contains("\"evicted\":true")
+            {
+                *msg = compact_tool_message(msg, Some(dir));
+                evicted_count += 1;
+            }
+        }
+    }
+
     let mut current_tokens = estimate_request_tokens(&msgs, tools);
     let trigger_tokens = ((ctx as f64) * trigger_pct) as usize;
     let target_tokens = ((ctx as f64) * target_pct) as usize;
@@ -278,12 +386,10 @@ pub fn fit_messages_to_budget(
     if current_tokens <= trigger_tokens {
         return BudgetResult {
             messages: msgs,
-            evicted_count: 0,
+            evicted_count,
             estimated_tokens: current_tokens,
         };
     }
-
-    let mut evicted_count = 0usize;
 
     // Pass 1: Evict older large tool outputs (preserving system prompt + protected tail)
     let protected_tail = keep_recent.min(msgs.len().saturating_sub(1)).max(1);
@@ -292,10 +398,14 @@ pub fn fit_messages_to_budget(
         if current_tokens <= target_tokens {
             break;
         }
-        if msgs[idx].role != Role::Tool || msgs[idx].content.len() <= min_evict_chars {
+        if msgs[idx].role != Role::Tool
+            || msgs[idx].content.len() <= min_evict_chars
+            || msgs[idx].content.contains("\"masked\":true")
+            || msgs[idx].content.contains("\"evicted\":true")
+        {
             continue;
         }
-        msgs[idx] = compact_tool_message(&msgs[idx]);
+        msgs[idx] = compact_tool_message(&msgs[idx], offload_dir);
         evicted_count += 1;
         current_tokens = estimate_request_tokens(&msgs, tools);
     }
@@ -314,10 +424,14 @@ pub fn fit_messages_to_budget(
         if current_tokens <= target_tokens {
             break;
         }
-        if msgs[idx].role != Role::Tool || msgs[idx].content.len() <= min_evict_chars {
+        if msgs[idx].role != Role::Tool
+            || msgs[idx].content.len() <= min_evict_chars
+            || msgs[idx].content.contains("\"masked\":true")
+            || msgs[idx].content.contains("\"evicted\":true")
+        {
             continue;
         }
-        msgs[idx] = compact_tool_message(&msgs[idx]);
+        msgs[idx] = compact_tool_message(&msgs[idx], offload_dir);
         evicted_count += 1;
         current_tokens = estimate_request_tokens(&msgs, tools);
     }
@@ -330,19 +444,34 @@ pub fn fit_messages_to_budget(
         };
     }
 
-    // Pass 3: Drop oldest atomic turns cleanly (preferring historical user turns before active prompt)
+    // Pass 3: Drop oldest atomic turns cleanly (never deleting the active prompt when a trailing
+    // internal nudge/synthesis User message is appended).
     let has_system = msgs.first().map(|m| m.role == Role::System).unwrap_or(false);
     let head: Vec<ChatMessage> = if has_system { vec![msgs[0].clone()] } else { Vec::new() };
     let body = if has_system { &msgs[1..] } else { &msgs[..] };
     let mut groups = group_atomic_turns(body);
 
     while groups.len() > 2 && current_tokens > target_tokens {
-        let user_group_count = groups
+        let last_is_nudge = groups
+            .last()
+            .and_then(|g| g.first())
+            .is_some_and(|m| {
+                m.role == Role::User
+                    && (m.content.starts_with("Please provide your ")
+                        || m.content.starts_with("You have reached the tool-call limit")
+                        || m.content.starts_with("Your previous response hit the output length limit"))
+            });
+        let non_nudge_users = groups
             .iter()
+            .take(if last_is_nudge {
+                groups.len().saturating_sub(1)
+            } else {
+                groups.len()
+            })
             .filter(|g| g.first().map(|m| m.role == Role::User).unwrap_or(false))
             .count();
 
-        if user_group_count > 1 {
+        if non_nudge_users > 1 {
             groups.remove(0);
             while groups.len() > 1
                 && groups

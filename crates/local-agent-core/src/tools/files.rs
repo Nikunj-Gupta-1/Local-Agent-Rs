@@ -4,7 +4,7 @@ use ignore::WalkBuilder;
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,10 +100,19 @@ fn build_tree_children(
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
-    entries.sort_by(|a, b| {
-        let a_dir = a.is_dir();
-        let b_dir = b.is_dir();
+    let mut entries: Vec<(PathBuf, std::fs::FileType)> = rd
+        .filter_map(|e| {
+            let entry = e.ok()?;
+            let ft = entry.file_type().ok()?;
+            if ft.is_symlink() {
+                return None;
+            }
+            Some((entry.path(), ft))
+        })
+        .collect();
+    entries.sort_by(|(a, a_ft), (b, b_ft)| {
+        let a_dir = a_ft.is_dir();
+        let b_dir = b_ft.is_dir();
         b_dir
             .cmp(&a_dir)
             .then_with(|| {
@@ -114,7 +123,7 @@ fn build_tree_children(
     });
 
     let mut nodes = Vec::new();
-    for entry in entries {
+    for (entry, ft) in entries {
         if *budget == 0 {
             break;
         }
@@ -130,7 +139,7 @@ fn build_tree_children(
             continue;
         }
         *budget = budget.saturating_sub(1);
-        let is_dir = entry.is_dir();
+        let is_dir = ft.is_dir();
         let relative = entry
             .strip_prefix(workspace_root)
             .unwrap_or(&entry)
@@ -144,7 +153,7 @@ fn build_tree_children(
         let size_bytes = if is_dir {
             None
         } else {
-            entry.metadata().ok().map(|m| m.len())
+            std::fs::symlink_metadata(&entry).ok().map(|m| m.len())
         };
         nodes.push(TreeNode {
             name,
@@ -246,15 +255,22 @@ pub fn search_in_files(
     }
 
     // Compile as case-insensitive regex, falling back cleanly to escaped literal if invalid regex.
-    let re = RegexBuilder::new(trimmed)
+    let re = match RegexBuilder::new(trimmed)
         .case_insensitive(true)
         .build()
         .or_else(|_| {
             RegexBuilder::new(&regex::escape(trimmed))
                 .case_insensitive(true)
                 .build()
-        })
-        .expect("escaped regex always compiles");
+        }) {
+        Ok(r) => r,
+        Err(err) => {
+            return Ok(json!({
+                "ok": false,
+                "error": format!("Invalid or overly large search pattern: {err}")
+            }));
+        }
+    };
 
     let glob_filter = file_glob
         .map(str::trim)
@@ -363,13 +379,35 @@ pub fn read_file(path: &str, roots: &[PathBuf], max_bytes: usize) -> Result<Valu
         return Ok(json!({"ok": false, "error": format!("Not a file: {path}")}));
     }
 
-    let raw = match std::fs::read(&p) {
-        Ok(b) => b,
+    let total_bytes = std::fs::metadata(&p).map(|m| m.len() as usize).unwrap_or(0);
+    let file = match std::fs::File::open(&p) {
+        Ok(f) => f,
         Err(err) => return Ok(json!({"ok": false, "error": format!("Could not read file: {err}")})),
     };
-    let total_bytes = raw.len();
-    let truncated = total_bytes > max_bytes;
-    let chunk = if truncated { &raw[..max_bytes] } else { &raw[..] };
+    let read_cap = max_bytes.saturating_add(1);
+    let mut raw = Vec::with_capacity(read_cap.min(total_bytes.saturating_add(1)).min(262_144));
+    if let Err(err) = file.take(read_cap as u64).read_to_end(&mut raw) {
+        return Ok(json!({"ok": false, "error": format!("Could not read file: {err}")}));
+    }
+
+    let truncated = raw.len() > max_bytes || total_bytes > max_bytes;
+    let mut cut = raw.len().min(max_bytes);
+    // Avoid splitting a multi-byte UTF-8 sequence when truncating.
+    if truncated && cut > 0 {
+        let mut back = 0usize;
+        while cut > 0 && back < 4 && std::str::from_utf8(&raw[cut.saturating_sub(4)..cut]).is_err() {
+            if (raw[cut - 1] & 0b1100_0000) == 0b1000_0000 {
+                cut -= 1;
+                back += 1;
+            } else if (raw[cut - 1] & 0b1000_0000) != 0 {
+                cut -= 1;
+                break;
+            } else {
+                break;
+            }
+        }
+    }
+    let chunk = &raw[..cut];
     let content = String::from_utf8_lossy(chunk).into_owned();
 
     Ok(json!({
@@ -377,7 +415,7 @@ pub fn read_file(path: &str, roots: &[PathBuf], max_bytes: usize) -> Result<Valu
         "path": p.to_string_lossy(),
         "content": content,
         "truncated": truncated,
-        "total_bytes": total_bytes,
+        "total_bytes": total_bytes.max(raw.len()),
         "returned_bytes": chunk.len(),
     }))
 }
@@ -398,19 +436,32 @@ pub fn stat_file(path: &str, roots: &[PathBuf]) -> Result<Value, GuardError> {
         .map(|st| DateTime::<Local>::from(st).to_rfc3339())
         .unwrap_or_default();
 
-    let total_lines = if p.is_file() {
-        std::fs::File::open(&p).ok().map(|f| {
-            let mut reader = BufReader::new(f);
-            let mut count = 0usize;
-            let mut buf = Vec::new();
-            while reader.read_until(b'\n', &mut buf).unwrap_or(0) > 0 {
-                count += 1;
-                buf.clear();
+    const MAX_STAT_SCAN_BYTES: u64 = 4 * 1024 * 1024;
+    let (total_lines, word_count) = if p.is_file() && meta.len() <= MAX_STAT_SCAN_BYTES {
+        match std::fs::File::open(&p) {
+            Ok(f) => {
+                let mut reader = BufReader::new(f);
+                let mut lines = 0usize;
+                let mut words = 0usize;
+                let mut is_binary = false;
+                let mut buf = Vec::new();
+                while reader.read_until(b'\n', &mut buf).unwrap_or(0) > 0 {
+                    lines += 1;
+                    if !is_binary {
+                        if lines <= 4 && buf.iter().take(512).any(|&b| b == 0) {
+                            is_binary = true;
+                        } else if let Ok(s) = std::str::from_utf8(&buf) {
+                            words += s.split_whitespace().count();
+                        }
+                    }
+                    buf.clear();
+                }
+                (Some(lines), if is_binary { None } else { Some(words) })
             }
-            count
-        })
+            Err(_) => (None, None),
+        }
     } else {
-        None
+        (None, None)
     };
 
     let suffix = p
@@ -427,6 +478,7 @@ pub fn stat_file(path: &str, roots: &[PathBuf]) -> Result<Value, GuardError> {
         "is_dir": p.is_dir(),
         "suffix": suffix,
         "total_lines": total_lines,
+        "word_count": word_count,
     }))
 }
 
@@ -452,55 +504,75 @@ pub fn read_file_lines(
         return Ok(json!({"ok": false, "error": "end_line must be >= start_line"}));
     }
 
-    let raw = match std::fs::read(&p) {
-        Ok(b) => b,
+    let file = match std::fs::File::open(&p) {
+        Ok(f) => f,
         Err(err) => return Ok(json!({"ok": false, "error": format!("Could not read file: {err}")})),
     };
-    let text = String::from_utf8_lossy(&raw);
-    let all_lines: Vec<&str> = text.split_inclusive('\n').collect();
-    let total_lines = all_lines.len();
-    let requested_end = end_line.min(total_lines);
-    let mut truncated = false;
-
-    let mut effective_end = requested_end;
-    if max_lines > 0 && effective_end >= start_line && (effective_end - start_line + 1) > max_lines {
-        effective_end = start_line + max_lines - 1;
-        truncated = true;
-    }
-
-    let selected: &[&str] = if start_line > total_lines || effective_end < start_line {
-        &[]
-    } else {
-        &all_lines[(start_line - 1)..effective_end]
-    };
-
+    let mut reader = BufReader::new(file);
+    let mut raw_line = Vec::new();
+    let mut total_lines = 0usize;
     let mut content = String::new();
     let mut kept_count = 0usize;
-    if max_bytes > 0 {
-        for &ln in selected {
-            if content.len() + ln.len() > max_bytes && kept_count > 0 {
-                truncated = true;
-                break;
+    let mut truncated = false;
+
+    let max_allowed_end = if max_lines > 0 {
+        end_line.min(start_line.saturating_add(max_lines - 1))
+    } else {
+        end_line
+    };
+
+    loop {
+        raw_line.clear();
+        let n = match reader.read_until(b'\n', &mut raw_line) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) => {
+                return Ok(json!({"ok": false, "error": format!("Could not read file: {err}")}));
             }
-            content.push_str(ln);
+        };
+        if n == 0 {
+            break;
+        }
+        total_lines += 1;
+
+        if total_lines < start_line || total_lines > end_line {
+            continue;
+        }
+        if total_lines > max_allowed_end {
+            truncated = true;
+            continue;
+        }
+
+        let ln_str = String::from_utf8_lossy(&raw_line);
+        if max_bytes > 0 {
+            if content.len() + ln_str.len() > max_bytes && kept_count > 0 {
+                truncated = true;
+                continue;
+            }
+            if !truncated {
+                content.push_str(&ln_str);
+                kept_count += 1;
+                if content.len() > max_bytes {
+                    let mut cut = max_bytes;
+                    while cut > 0 && !content.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    content.truncate(cut);
+                    truncated = true;
+                }
+            }
+        } else {
+            content.push_str(&ln_str);
             kept_count += 1;
         }
-        if content.len() > max_bytes {
-            let mut cut = max_bytes;
-            while cut > 0 && !content.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            content.truncate(cut);
-            truncated = true;
-        }
-        if kept_count > 0 {
-            effective_end = start_line + kept_count - 1;
-        }
-    } else {
-        for &ln in selected {
-            content.push_str(ln);
-        }
     }
+
+    let requested_end = end_line.min(total_lines);
+    let effective_end = if kept_count > 0 {
+        start_line + kept_count - 1
+    } else {
+        requested_end
+    };
 
     let mut res = json!({
         "ok": true,

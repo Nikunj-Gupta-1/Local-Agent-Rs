@@ -276,7 +276,8 @@ pub async fn run_daemon(args: DaemonArgs, headless_service: bool) {
         });
     }
 
-    if !headless_service {
+    // Register OS termination signal handlers unconditionally (including headless service mode)
+    {
         let cancel_sig = shutdown.clone();
         let engine_sig = engine.clone();
         tokio::spawn(async move {
@@ -302,14 +303,14 @@ pub async fn run_daemon(args: DaemonArgs, headless_service: bool) {
                         }
                     } => {}
                 }
-                engine_sig.interrupt();
+                engine_sig.interrupt_all();
                 cancel_sig.cancel();
             }
 
             #[cfg(not(unix))]
             {
                 if tokio::signal::ctrl_c().await.is_ok() {
-                    engine_sig.interrupt();
+                    engine_sig.interrupt_all();
                     cancel_sig.cancel();
                 }
             }

@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod network;
+pub mod presence;
 pub mod routes;
 pub mod runner;
 pub mod static_web;

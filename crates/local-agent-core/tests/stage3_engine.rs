@@ -4,8 +4,8 @@ use local_agent_core::agents::engine::AgentEngine;
 use local_agent_core::config::AppConfig;
 use local_agent_core::providers::{ChatRequest, LlmProvider, ProviderStream};
 use local_agent_core::types::{
-    AgentEvent, ClassifierMode, ConnectionTestResult, ContextMode, HitlResponse, ProviderChunk,
-    ProviderKind, Role, SafetyMode, ToolCall,
+    AgentEvent, AssistantMode, ClassifierMode, ConnectionTestResult, ContextMode, HitlResponse,
+    ProviderChunk, ProviderKind, Role, SafetyMode, ToolCall,
 };
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -162,6 +162,7 @@ fn test_engine(td: &tempfile::TempDir) -> AgentEngine {
 async fn multi_agent_dag_diff_preview_hitl_replan_and_session_persistence() {
     let td = tempfile::tempdir().unwrap();
     let engine = test_engine(&td);
+    engine.set_assistant_mode(AssistantMode::Deep);
     engine.set_provider_override(Some(Arc::new(ScriptedMultiAgentProvider {
         retried_1: AtomicBool::new(false),
     })));
@@ -219,6 +220,7 @@ async fn multi_agent_dag_diff_preview_hitl_replan_and_session_persistence() {
 async fn interrupt_while_paused_on_hitl_never_deadlocks() {
     let td = tempfile::tempdir().unwrap();
     let engine = test_engine(&td);
+    engine.set_assistant_mode(AssistantMode::Deep);
     engine.set_provider_override(Some(Arc::new(ScriptedMultiAgentProvider {
         retried_1: AtomicBool::new(false),
     })));
@@ -397,4 +399,224 @@ async fn direct_loop_guarantees_synthesis_empty_recovery_and_history() {
         .await;
     assert_eq!(outside["ok"], false);
     assert_eq!(outside["error_type"], "PermissionError");
+}
+
+#[tokio::test]
+async fn v15_deep_mode_unbounded_critic_retries_past_three_and_persists_compacted_memory() {
+    struct FourAttemptCriticProvider {
+        critic_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LlmProvider for FourAttemptCriticProvider {
+        fn id(&self) -> ProviderKind { ProviderKind::Magnitude }
+        fn label(&self) -> &'static str { "MockDeep" }
+        fn model(&self) -> &str { "mock-deep" }
+        fn context_window(&self) -> usize { 65_536 }
+        fn endpoint_url(&self) -> Option<&str> { None }
+        async fn test_connection(&self, _: CancellationToken) -> ConnectionTestResult {
+            ConnectionTestResult { ok: true, message: "ok".into(), models: vec![], normalized_url: None }
+        }
+        fn chat_stream(&self, req: ChatRequest, _: CancellationToken) -> ProviderStream<'_> {
+            let sys_txt = req.messages.first().map(|m| m.content.clone()).unwrap_or_default();
+            let last_is_tool = req.messages.last().is_some_and(|m| m.role == Role::Tool);
+
+            if sys_txt.contains("PlannerAgent") {
+                let plan = json!({
+                    "complexity": "small",
+                    "reasoning": "Single writing subtask",
+                    "subtasks": [
+                        {"id": 1, "title": "Write Chapter 1", "scope": "Write full prose to ch1.md", "depends_on": []}
+                    ]
+                }).to_string();
+                return Box::pin(stream! {
+                    yield ProviderChunk::Token { content: plan.clone() };
+                    yield ProviderChunk::Done {
+                        content: plan, thinking: String::new(), tool_calls: vec![],
+                        finish_reason: Some("stop".into()), ttft_ms: Some(1), tok_per_sec: Some(100.0), output_tokens_est: 20,
+                    };
+                });
+            }
+
+            if sys_txt.contains("CriticAgent") {
+                let attempt = self.critic_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let verdict = if attempt < 4 {
+                    json!({
+                        "satisfied": false,
+                        "reason": format!("Attempt {attempt} too short; expand chapter prose."),
+                        "next_action": "Write more detailed scenes to ch1.md",
+                        "needs_replan": false
+                    })
+                } else {
+                    json!({
+                        "satisfied": true,
+                        "reason": "Full chapter verified on attempt 4.",
+                        "next_action": "",
+                        "needs_replan": false
+                    })
+                }.to_string();
+                return Box::pin(stream! {
+                    yield ProviderChunk::Token { content: verdict.clone() };
+                    yield ProviderChunk::Done {
+                        content: verdict, thinking: String::new(), tool_calls: vec![],
+                        finish_reason: Some("stop".into()), ttft_ms: Some(1), tok_per_sec: Some(100.0), output_tokens_est: 15,
+                    };
+                });
+            }
+
+            if sys_txt.contains("working-memory compactor") {
+                let compacted = json!({
+                    "rolling_summary": "Completed Chapter 1 of the Obsidian Dragon saga in ch1.md.",
+                    "continuity_ledger": "Protagonist Aria arrived at the Obsidian Spire with the silver key.",
+                    "new_pinned_facts": ["Aria carries the silver key to the Obsidian Spire."]
+                }).to_string();
+                return Box::pin(stream! {
+                    yield ProviderChunk::Token { content: compacted.clone() };
+                    yield ProviderChunk::Done {
+                        content: compacted, thinking: String::new(), tool_calls: vec![],
+                        finish_reason: Some("stop".into()), ttft_ms: Some(1), tok_per_sec: Some(100.0), output_tokens_est: 25,
+                    };
+                });
+            }
+
+            if last_is_tool {
+                let msg = "Updated ch1.md with expanded prose.".to_string();
+                return Box::pin(stream! {
+                    yield ProviderChunk::Token { content: msg.clone() };
+                    yield ProviderChunk::Done {
+                        content: msg, thinking: String::new(), tool_calls: vec![],
+                        finish_reason: Some("stop".into()), ttft_ms: Some(1), tok_per_sec: Some(100.0), output_tokens_est: 8,
+                    };
+                });
+            }
+
+            let tc = ToolCall::function(
+                "tc_write_ch1",
+                "write_file",
+                json!({"path": "ch1.md", "content": "Aria stepped through the mist toward the Obsidian Spire.\n"}).to_string(),
+            );
+            Box::pin(stream! {
+                yield ProviderChunk::ToolCall { tool_call: tc.clone() };
+                yield ProviderChunk::Done {
+                    content: String::new(), thinking: String::new(), tool_calls: vec![tc],
+                    finish_reason: Some("tool_calls".into()), ttft_ms: Some(1), tok_per_sec: Some(100.0), output_tokens_est: 10,
+                };
+            })
+        }
+    }
+
+    let td = tempfile::tempdir().unwrap();
+    let engine = test_engine(&td);
+    let mut cfg = engine.config_snapshot();
+    cfg.assistant_mode = AssistantMode::Deep;
+    cfg.safety_mode = SafetyMode::Auto;
+    // Deliberately set critic_enabled = false to verify Deep Mode ALWAYS auto-enables Critic
+    cfg.agents.critic_enabled = false;
+    cfg.agents.auto_summarize_turns = true;
+    engine.update_config(cfg);
+
+    let mock = Arc::new(FourAttemptCriticProvider {
+        critic_calls: AtomicUsize::new(0),
+    });
+    engine.set_provider_override(Some(mock.clone()));
+
+    let sid = engine.active_session_id();
+    let (_run_id, mut rx) = engine.start_run("Write Chapter 1 of the Obsidian Dragon saga", None);
+    let mut eval_attempts = Vec::new();
+    let mut saw_compacted = false;
+    let mut saw_replan = false;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            AgentEvent::SubtaskEvaluated { attempt, .. } => eval_attempts.push(attempt),
+            AgentEvent::ContextCompacted { .. } => saw_compacted = true,
+            AgentEvent::PlanUpdated { .. } => saw_replan = true,
+            _ => {}
+        }
+    }
+
+    assert_eq!(eval_attempts, vec![1, 2, 3, 4], "Deep mode must retry past old .min(2) cap until Critic accepts");
+    assert!(!saw_replan, "Pure Executor <-> Critic loop must not auto-replan when needs_replan is false");
+    assert!(saw_compacted, "ContextCompactor must compact after Deep subtask");
+    assert!(td.path().join("ch1.md").exists(), "Executor must have written ch1.md via write_file");
+
+    // Verify per-session rolling summary + pinned facts persisted to SQLite sessions.db
+    let stored = engine.session_store().get_session(&sid).unwrap().unwrap();
+    assert!(stored.scratchpad.rolling_summary.contains("Obsidian Dragon"));
+    assert!(stored.scratchpad.continuity_ledger.contains("silver key"));
+    assert!(stored.scratchpad.pinned_facts.iter().any(|f| f.contains("silver key")));
+}
+
+#[tokio::test]
+async fn v15_light_mode_optional_critic_retries_until_done() {
+    struct LightCriticMock {
+        critic_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LlmProvider for LightCriticMock {
+        fn id(&self) -> ProviderKind { ProviderKind::Magnitude }
+        fn label(&self) -> &'static str { "MockLight" }
+        fn model(&self) -> &str { "mock-light" }
+        fn context_window(&self) -> usize { 65_536 }
+        fn endpoint_url(&self) -> Option<&str> { None }
+        async fn test_connection(&self, _: CancellationToken) -> ConnectionTestResult {
+            ConnectionTestResult { ok: true, message: "ok".into(), models: vec![], normalized_url: None }
+        }
+        fn chat_stream(&self, req: ChatRequest, _: CancellationToken) -> ProviderStream<'_> {
+            let sys_txt = req.messages.first().map(|m| m.content.clone()).unwrap_or_default();
+            if sys_txt.contains("CriticAgent") {
+                let n = self.critic_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let verdict = if n == 1 {
+                    json!({"satisfied": false, "reason": "Missing requested summary table.", "next_action": "Add table", "needs_replan": false})
+                } else {
+                    json!({"satisfied": true, "reason": "Summary table included.", "next_action": "", "needs_replan": false})
+                }.to_string();
+                return Box::pin(stream! {
+                    yield ProviderChunk::Token { content: verdict.clone() };
+                    yield ProviderChunk::Done {
+                        content: verdict, thinking: String::new(), tool_calls: vec![],
+                        finish_reason: Some("stop".into()), ttft_ms: Some(1), tok_per_sec: Some(100.0), output_tokens_est: 10,
+                    };
+                });
+            }
+            let reply = if self.critic_calls.load(Ordering::SeqCst) == 0 {
+                "Initial short answer."
+            } else {
+                "Complete answer with summary table."
+            }.to_string();
+            Box::pin(stream! {
+                yield ProviderChunk::Token { content: reply.clone() };
+                yield ProviderChunk::Done {
+                    content: reply, thinking: String::new(), tool_calls: vec![],
+                    finish_reason: Some("stop".into()), ttft_ms: Some(1), tok_per_sec: Some(100.0), output_tokens_est: 8,
+                };
+            })
+        }
+    }
+
+    let td = tempfile::tempdir().unwrap();
+    let engine = test_engine(&td);
+    let mut cfg = engine.config_snapshot();
+    cfg.assistant_mode = AssistantMode::Light;
+    cfg.agents.critic_enabled = true;
+    cfg.agents.auto_summarize_turns = false;
+    engine.update_config(cfg);
+    engine.set_provider_override(Some(Arc::new(LightCriticMock {
+        critic_calls: AtomicUsize::new(0),
+    })));
+
+    let (_, mut rx) = engine.start_run("Compare Rust and Go with a summary table", None);
+    let mut verdicts = Vec::new();
+    let mut tokens = String::new();
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            AgentEvent::SubtaskEvaluated { subtask_id, attempt, satisfied, .. } => {
+                verdicts.push((subtask_id, attempt, satisfied));
+            }
+            AgentEvent::Token { content } => tokens.push_str(&content),
+            _ => {}
+        }
+    }
+    assert_eq!(verdicts, vec![(0, 1, false), (0, 2, true)]);
+    assert!(tokens.contains("Complete answer with summary table."));
 }

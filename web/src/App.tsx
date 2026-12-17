@@ -21,8 +21,14 @@ import {
   ChevronDown,
   LogOut,
   Cpu,
+  Globe,
+  BookOpen,
+  MonitorSmartphone,
+  Zap,
+  Layers,
+  AlertTriangle,
 } from 'lucide-react';
-import { api, AuthError } from './api';
+import { api, AuthError, LocalModelBusyError } from './api';
 import {
   applyAgentEvent,
   historyToTimeline,
@@ -32,12 +38,16 @@ import {
 } from './timeline';
 import {
   PROVIDER_META,
+  type AgentEvent,
+  type AssistantMode,
   type AuthStatus,
   type ContextMode,
   type DaemonStateResponse,
   type HitlResponse,
+  type LocalLockConflict,
   type ProviderKind,
   type SafetyMode,
+  type SessionOverrides,
   type TimelineItem,
   type TreeNode,
   type UsageMetrics,
@@ -53,14 +63,49 @@ import {
   MemoryModal,
   SettingsModal,
 } from './components/Modals';
+import { DevicesModal, LocalBusyModal, SkillsModal } from './components/V15Modals';
 
 const QUICK_PROMPTS = [
-  'Inspect this workspace and summarize the architecture and entry points.',
-  'Search the workspace for TODO or FIXME comments and prioritize them.',
-  'Check git status and summarize recent changes concisely.',
+  'Research the latest developments in local LLMs and write a structured briefing with sources.',
+  'Draft a rich 2,500-word story chapter in chapters/ch1.md and track continuity in working memory.',
+  'Inspect this workspace, summarize key files, and suggest practical next improvements.',
 ];
 
+function getOrCreateClientId(): string {
+  try {
+    const existing = sessionStorage.getItem('local_agent_client_id');
+    if (existing) return existing;
+    const generated = `tab_${Math.random().toString(36).slice(2, 10)}_${Date.now().toString(36)}`;
+    sessionStorage.setItem('local_agent_client_id', generated);
+    return generated;
+  } catch {
+    return `tab_${Date.now().toString(36)}`;
+  }
+}
+
+function getSavedTabSessionId(): string | undefined {
+  try {
+    return sessionStorage.getItem('local_agent_session_id') || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function saveTabSessionId(sid: string) {
+  try {
+    sessionStorage.setItem('local_agent_session_id', sid);
+  } catch {
+    // Ignore private-mode storage restrictions
+  }
+}
+
 export function App() {
+  const clientIdRef = useRef<string>(getOrCreateClientId());
+  const sessionIdRef = useRef<string | undefined>(getSavedTabSessionId());
+  const runSeqRef = useRef<number>(0);
+  const hydrateSeqRef = useRef<number>(0);
+  const selectSeqRef = useRef<number>(0);
+
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     const saved = localStorage.getItem('local_agent_theme');
     return saved === 'light' ? 'light' : 'dark';
@@ -68,6 +113,7 @@ export function App() {
 
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [bootError, setBootError] = useState<string | null>(null);
   const [state, setState] = useState<DaemonStateResponse | null>(null);
   const [treeNodes, setTreeNodes] = useState<TreeNode[]>([]);
   const [loadingTree, setLoadingTree] = useState(false);
@@ -82,13 +128,21 @@ export function App() {
   const [redirectText, setRedirectText] = useState('');
   const [showRedirect, setShowRedirect] = useState(false);
 
+  // Presence & 409 Local Busy Conflict state
+  const [presenceDevicesCount, setPresenceDevicesCount] = useState(1);
+  const [localLock, setLocalLock] = useState<LocalLockConflict | null>(null);
+  const [busyConflict, setBusyConflict] = useState<{
+    conflict: LocalLockConflict;
+    pendingPrompt: string;
+  } | null>(null);
+
   // Responsive drawer & modal state
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(true);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [mobileControlsOpen, setMobileControlsOpen] = useState(false);
   const [activeModal, setActiveModal] = useState<
-    null | 'settings' | 'memory' | 'connect' | 'folder' | { preview: string }
+    null | 'settings' | 'memory' | 'connect' | 'folder' | 'skills' | 'devices' | { preview: string }
   >(null);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -109,17 +163,25 @@ export function App() {
     localStorage.setItem('local_agent_theme', theme);
   }, [theme]);
 
+  // Abort active SSE stream on unmount
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
+
   const showToast = useCallback((msg: string) => {
     setToast(msg);
     window.setTimeout(() => {
       setToast((cur) => (cur === msg ? null : cur));
-    }, 2400);
+    }, 2600);
   }, []);
 
-  const refreshTree = useCallback(async () => {
+  const refreshTree = useCallback(async (sid?: string) => {
+    const targetSid = sid ?? sessionIdRef.current;
     setLoadingTree(true);
     try {
-      const res = await api.getWorkspaceTree(4, 600);
+      const res = await api.getWorkspaceTree(4, 600, targetSid);
       setTreeNodes(res.nodes);
     } catch {
       // Ignore tree errors when unauthenticated
@@ -128,60 +190,157 @@ export function App() {
     }
   }, []);
 
+  const handleStreamEvent = useCallback(
+    (ev: AgentEvent) => {
+      if (ev.type === 'status') {
+        setStatusLine(ev.message);
+      } else if (ev.type === 'token' || ev.type === 'thinking') {
+        setStatusLine(null);
+      } else if (ev.type === 'usage_metrics') {
+        setMetrics(ev.metrics);
+      } else if (ev.type === 'scratchpad_updated') {
+        setState((prev) => (prev ? { ...prev, scratchpad: ev.scratchpad } : prev));
+      } else if (ev.type === 'complete') {
+        setStatusLine(null);
+        setState((prev) =>
+          prev ? { ...prev, scratchpad: ev.scratchpad, active_session_id: ev.session_id } : prev
+        );
+      } else if (ev.type === 'user_notification') {
+        showToast(`${ev.title}: ${ev.message}`);
+      }
+      setTimeline((prev) => applyAgentEvent(prev, ev));
+    },
+    [showToast]
+  );
+
+  const hydrateStateRef = useRef<((syncTimeline?: boolean, explicitSessionId?: string) => Promise<DaemonStateResponse | null>) | null>(null);
+
+  const attachToRunningSession = useCallback(
+    async (sid: string) => {
+      const mySeq = ++runSeqRef.current;
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+      setIsStreaming(true);
+      setStatusLine('Reconnecting to active run…');
+      try {
+        await api.subscribeSessionEvents(
+          sid,
+          (ev) => {
+            if (runSeqRef.current !== mySeq) return;
+            handleStreamEvent(ev);
+          },
+          controller.signal
+        );
+      } catch (err) {
+        if (runSeqRef.current !== mySeq) return;
+        if (err instanceof AuthError) {
+          setAuthStatus((prev) => (prev ? { ...prev, authenticated: false } : prev));
+        }
+      } finally {
+        if (runSeqRef.current === mySeq) {
+          abortRef.current = null;
+          setIsStreaming(false);
+          setStatusLine(null);
+          setTimeline((prev) => sealOpenBlocks(prev, true));
+          hydrateStateRef.current?.(false, sid).catch(() => {});
+        }
+      }
+    },
+    [handleStreamEvent]
+  );
+
   const hydrateState = useCallback(
-    async (syncTimeline = false) => {
-      const st = await api.getState();
+    async (syncTimeline = false, explicitSessionId?: string) => {
+      const myHydrateSeq = ++hydrateSeqRef.current;
+      const sid = explicitSessionId ?? sessionIdRef.current;
+      const st = await api.getState(sid);
+      // Guard against stale background hydrations overwriting a newer session switch
+      if (hydrateSeqRef.current !== myHydrateSeq) {
+        return null;
+      }
+      sessionIdRef.current = st.active_session_id;
+      saveTabSessionId(st.active_session_id);
       setState(st);
+      setPresenceDevicesCount(Math.max(1, st.connected_devices_count ?? 1));
+      setLocalLock(st.local_lock ?? null);
       if (syncTimeline) {
         setTimeline(historyToTimeline(st.active_history));
       }
-      refreshTree();
+      refreshTree(st.active_session_id);
+      if (syncTimeline && st.is_running) {
+        attachToRunningSession(st.active_session_id);
+      }
       return st;
     },
-    [refreshTree]
+    [refreshTree, attachToRunningSession]
   );
 
-  // Initial auth bootstrap (supports QR `?pair=<token>` link!)
-  useEffect(() => {
-    let active = true;
-    async function bootstrap() {
-      const params = new URLSearchParams(window.location.search);
-      const pairToken = params.get('pair');
-      if (pairToken) {
-        try {
-          await api.login(pairToken);
-        } catch (err) {
-          if (active) {
-            setAuthError(err instanceof Error ? err.message : 'Pairing token invalid');
-          }
-        }
-        // Strip token from browser URL bar immediately
-        params.delete('pair');
-        const cleanSearch = params.toString();
-        const cleanUrl = `${window.location.pathname}${cleanSearch ? `?${cleanSearch}` : ''}${window.location.hash}`;
-        window.history.replaceState({}, '', cleanUrl);
-      }
+  hydrateStateRef.current = hydrateState;
 
+  const bootstrap = useCallback(async () => {
+    setBootError(null);
+    const params = new URLSearchParams(window.location.search);
+    const pairToken = params.get('pair');
+    if (pairToken) {
       try {
-        const status = await api.authStatus();
-        if (!active) return;
-        setAuthStatus(status);
-        if (status.authenticated) {
-          await hydrateState(true);
-        }
+        await api.login(pairToken);
       } catch (err) {
-        if (active) {
-          setAuthError(err instanceof Error ? err.message : 'Cannot reach daemon');
-        }
+        setAuthError(err instanceof Error ? err.message : 'Pairing token invalid');
       }
+      params.delete('pair');
+      const cleanSearch = params.toString();
+      const cleanUrl = `${window.location.pathname}${cleanSearch ? `?${cleanSearch}` : ''}${window.location.hash}`;
+      window.history.replaceState({}, '', cleanUrl);
     }
-    bootstrap();
-    return () => {
-      active = false;
-    };
+
+    try {
+      const status = await api.authStatus();
+      setAuthStatus(status);
+      if (status.authenticated) {
+        await hydrateState(true);
+      }
+    } catch (err) {
+      setBootError(err instanceof Error ? err.message : 'Cannot reach Local-Agent-Rs daemon');
+    }
   }, [hydrateState]);
 
-  // Live waiting timer (super helpful during cold model loads in LM Studio / large quants)
+  useEffect(() => {
+    bootstrap();
+  }, [bootstrap]);
+
+  // Multi-device Presence Heartbeat (every 10s) + instant leave beacon on tab close
+  const currentSessionId = state?.active_session_id;
+  useEffect(() => {
+    if (!authStatus?.authenticated || !currentSessionId) return;
+    const cid = clientIdRef.current;
+    let active = true;
+
+    const beat = () => {
+      api
+        .presenceHeartbeat(cid, currentSessionId)
+        .then((res) => {
+          if (!active) return;
+          setPresenceDevicesCount(Math.max(1, res.connected_devices_count));
+          setLocalLock(res.local_lock);
+        })
+        .catch(() => {});
+    };
+
+    beat();
+    const timer = window.setInterval(beat, 10_000);
+    const onPageHide = () => {
+      api.presenceLeaveBeacon(cid);
+    };
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      window.removeEventListener('pagehide', onPageHide);
+    };
+  }, [authStatus?.authenticated, currentSessionId]);
+
+  // Live waiting timer
   useEffect(() => {
     if (!isStreaming || !statusLine) {
       setWaitSeconds(0);
@@ -229,12 +388,14 @@ export function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isStreaming]);
+  }, [isStreaming, currentSessionId]);
 
   async function handleSend(overrideText?: string) {
     const text = (overrideText ?? prompt).trim();
     if (!text || isStreaming) return;
 
+    const mySeq = ++runSeqRef.current;
+    const userMsgId = nextTimelineId('user');
     setPrompt('');
     if (composerRef.current) {
       composerRef.current.style.height = 'auto';
@@ -246,7 +407,7 @@ export function App() {
 
     setTimeline((prev) => [
       ...sealOpenBlocks(prev),
-      { id: nextTimelineId('user'), kind: 'user', content: text },
+      { id: userMsgId, kind: 'user', content: text },
     ]);
 
     const controller = new AbortController();
@@ -255,62 +416,64 @@ export function App() {
     try {
       await api.streamRun(
         text,
-        state?.active_session_id,
+        sessionIdRef.current ?? state?.active_session_id,
+        clientIdRef.current,
         (ev) => {
-          if (ev.type === 'status') {
-            setStatusLine(ev.message);
-          } else if (ev.type === 'token' || ev.type === 'thinking') {
-            setStatusLine(null);
-          } else if (ev.type === 'usage_metrics') {
-            setMetrics(ev.metrics);
-          } else if (ev.type === 'scratchpad_updated') {
-            setState((prev) => (prev ? { ...prev, scratchpad: ev.scratchpad } : prev));
-          } else if (ev.type === 'complete') {
-            setStatusLine(null);
-            setState((prev) =>
-              prev ? { ...prev, scratchpad: ev.scratchpad, active_session_id: ev.session_id } : prev
-            );
-          } else if (ev.type === 'user_notification') {
-            showToast(`${ev.title}: ${ev.message}`);
-          }
-          setTimeline((prev) => applyAgentEvent(prev, ev));
+          if (runSeqRef.current !== mySeq) return;
+          handleStreamEvent(ev);
         },
         controller.signal
       );
     } catch (err) {
+      if (runSeqRef.current !== mySeq) return;
       if (err instanceof AuthError) {
         setAuthStatus((prev) => (prev ? { ...prev, authenticated: false } : prev));
+      } else if (err instanceof LocalModelBusyError) {
+        // Roll back the optimistic user bubble and show the friendly 409 conflict modal
+        setTimeline((prev) => prev.filter((item) => item.id !== userMsgId));
+        setLocalLock(err.lock);
+        setBusyConflict({ conflict: err.lock, pendingPrompt: text });
       } else if (!(err instanceof DOMException && err.name === 'AbortError')) {
         const message = err instanceof Error ? err.message : 'Stream disconnected';
         setTimeline((prev) => [
-          ...sealOpenBlocks(prev),
+          ...sealOpenBlocks(prev, true),
           { id: nextTimelineId('err'), kind: 'banner', level: 'error', message },
         ]);
       }
     } finally {
-      abortRef.current = null;
-      setIsStreaming(false);
-      setStatusLine(null);
-      setShowRedirect(false);
-      setTimeline((prev) => sealOpenBlocks(prev));
-      hydrateState(false).catch(() => {});
+      if (runSeqRef.current === mySeq) {
+        abortRef.current = null;
+        setIsStreaming(false);
+        setStatusLine(null);
+        setShowRedirect(false);
+        setTimeline((prev) => sealOpenBlocks(prev, true));
+        hydrateState(false).catch(() => {});
+      }
     }
   }
 
   async function handleStop() {
+    const activeController = abortRef.current;
     try {
-      await api.interruptRun();
+      await api.interruptRun(sessionIdRef.current ?? state?.active_session_id);
+      // Give the daemon up to 1.5s to flush the `interrupted` event and drop ActiveRunGuard cleanly
+      // before falling back to a client-side HTTP abort.
+      window.setTimeout(() => {
+        if (abortRef.current === activeController) {
+          activeController?.abort();
+        }
+      }, 1500);
     } catch {
-      // Fall back to aborting HTTP stream directly
+      // Fall back to aborting HTTP stream directly if interrupt endpoint failed
+      activeController?.abort();
     }
-    abortRef.current?.abort();
   }
 
   async function handleRedirect() {
     const clean = redirectText.trim();
     if (!clean) return;
     try {
-      await api.redirectRun(clean);
+      await api.redirectRun(clean, sessionIdRef.current ?? state?.active_session_id);
       setRedirectText('');
       setShowRedirect(false);
       showToast('Redirect guidance sent to running agent');
@@ -330,10 +493,29 @@ export function App() {
     );
   }
 
-  async function patchQuick(patch: Record<string, unknown>, label?: string) {
+  async function patchSession(patch: SessionOverrides, label?: string): Promise<boolean> {
+    const sid = sessionIdRef.current ?? state?.active_session_id;
+    if (!sid) return false;
+    try {
+      const next = await api.patchSessionSettings(sid, patch);
+      setState(next);
+      setLocalLock(next.local_lock ?? null);
+      if (patch.workspace_root) {
+        refreshTree(sid);
+      }
+      if (label) showToast(label);
+      return true;
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Session update failed');
+      return false;
+    }
+  }
+
+  async function patchGlobalQuick(patch: Record<string, unknown>, label?: string) {
     try {
       const next = await api.patchConfig(patch);
-      setState(next);
+      // Re-hydrate for our tab's active session so our session overrides stay intact
+      await hydrateState(false, sessionIdRef.current ?? next.active_session_id);
       if (label) showToast(label);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Update failed');
@@ -341,46 +523,98 @@ export function App() {
   }
 
   async function handleNewSession() {
-    if (isStreaming) await handleStop();
-    await api.resetSession();
-    setTimeline([]);
-    setMetrics(null);
-    await hydrateState(false);
-    showToast('Started fresh session');
+    // Use POST /v1/sessions (isolated persisted session) so creating a new chat on Tab A
+    // NEVER kills or hijacks a running session on Tab/Device B!
+    try {
+      const created = await api.createSession();
+      runSeqRef.current += 1;
+      hydrateSeqRef.current += 1;
+      abortRef.current?.abort();
+      abortRef.current = null;
+      setIsStreaming(false);
+      setStatusLine(null);
+      sessionIdRef.current = created.id;
+      saveTabSessionId(created.id);
+      setTimeline([]);
+      setMetrics(null);
+      await hydrateState(false, created.id);
+      showToast('Started fresh session');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not create session');
+    }
   }
 
   async function handleSelectSession(id: string) {
-    if (isStreaming) await handleStop();
+    if (id === state?.active_session_id) return;
+    const mySelect = ++selectSeqRef.current;
     try {
       const rec = await api.activateSession(id);
+      if (selectSeqRef.current !== mySelect) return;
+      // Detach THIS tab's SSE stream only after the new session is confirmed
+      runSeqRef.current += 1;
+      hydrateSeqRef.current += 1;
+      abortRef.current?.abort();
+      abortRef.current = null;
+      setIsStreaming(false);
+      setStatusLine(null);
+      sessionIdRef.current = id;
+      saveTabSessionId(id);
       setTimeline(historyToTimeline(rec.history));
       setMetrics(null);
-      await hydrateState(false);
+      const st = await hydrateState(false, id);
+      if (selectSeqRef.current === mySelect && st?.is_running) {
+        attachToRunningSession(id);
+      }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Could not load session');
     }
   }
 
   async function handleRenameSession(id: string, title: string) {
-    await api.renameSession(id, title);
-    await hydrateState(false);
+    try {
+      await api.renameSession(id, title);
+      await hydrateState(false);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Rename failed');
+    }
   }
 
   async function handleDeleteSession(id: string) {
-    const res = await api.deleteSession(id);
-    if (id === state?.active_session_id) {
-      setTimeline([]);
-      setMetrics(null);
-    }
-    await hydrateState(false);
-    if (res.active_session_id) {
+    try {
+      const deletingActive = id === state?.active_session_id;
+      await api.deleteSession(id);
+      if (deletingActive) {
+        // Create an isolated fresh session for THIS tab instead of adopting another tab's global active_session_id
+        runSeqRef.current += 1;
+        hydrateSeqRef.current += 1;
+        abortRef.current?.abort();
+        abortRef.current = null;
+        setIsStreaming(false);
+        setStatusLine(null);
+        const created = await api.createSession();
+        sessionIdRef.current = created.id;
+        saveTabSessionId(created.id);
+        setTimeline([]);
+        setMetrics(null);
+        await hydrateState(false, created.id);
+      } else {
+        await hydrateState(false);
+      }
       showToast('Session deleted');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Delete failed');
     }
   }
 
   function handleMentionFile(relPath: string) {
     const token = `@${relPath} `;
     setPrompt((prev) => (prev.endsWith(' ') || !prev ? `${prev}${token}` : `${prev} ${token}`));
+    composerRef.current?.focus();
+  }
+
+  function handleInsertSkillCommand(skillName: string) {
+    const prefix = `/skill ${skillName} `;
+    setPrompt((prev) => (prev.trim() ? `${prefix}${prev}` : prefix));
     composerRef.current?.focus();
   }
 
@@ -399,6 +633,10 @@ export function App() {
   }
 
   async function handleLogout() {
+    runSeqRef.current += 1;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setIsStreaming(false);
     await api.logout();
     const status = await api.authStatus();
     setAuthStatus(status);
@@ -407,16 +645,52 @@ export function App() {
     }
   }
 
-  const activeProvider = state?.config.active_provider ?? 'magnitude';
+  const effectiveProvider: ProviderKind =
+    state?.effective_provider ?? state?.config.active_provider ?? 'magnitude';
+  const effectiveAssistantMode: AssistantMode =
+    state?.effective_assistant_mode ?? state?.config.assistant_mode ?? 'light';
+  const effectiveContextMode: ContextMode =
+    state?.effective_context_mode ?? state?.config.context_mode ?? 'normal';
+  const effectiveCriticEnabled: boolean =
+    effectiveAssistantMode === 'deep'
+      ? true
+      : (state?.effective_critic_enabled ?? state?.config.agents.critic_enabled ?? false);
+  const effectiveWebEnabled: boolean =
+    state?.effective_web_enabled ?? state?.config.web?.enabled ?? true;
+
   const activeModels = useMemo(() => {
     if (!state) return [];
-    return state.saved_models[activeProvider] ?? [state.active_model];
-  }, [state, activeProvider]);
+    const list = state.saved_models[effectiveProvider] ?? [];
+    if (state.active_model && !list.includes(state.active_model)) {
+      return [state.active_model, ...list];
+    }
+    return list.length > 0 ? list : [state.active_model];
+  }, [state, effectiveProvider]);
 
   const ctxPercent = useMemo(() => {
     if (!metrics || !metrics.context_window) return 0;
     return Math.min(100, (metrics.estimated_input_tokens / metrics.context_window) * 100);
   }, [metrics]);
+
+  // Boot Error Screen (never stuck in infinite spinner)
+  if (bootError) {
+    return (
+      <div className="h-dvh w-full flex flex-col items-center justify-center bg-slate-950 text-slate-200 gap-4 p-6 text-center">
+        <AlertTriangle className="w-8 h-8 text-amber-400" />
+        <div className="space-y-1 max-w-md">
+          <h1 className="text-base font-semibold">Cannot connect to Local-Agent-Rs</h1>
+          <p className="text-xs text-slate-400">{bootError}</p>
+        </div>
+        <button
+          type="button"
+          onClick={() => bootstrap()}
+          className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer"
+        >
+          Retry Connection
+        </button>
+      </div>
+    );
+  }
 
   // Loading / Auth Gate
   if (!authStatus) {
@@ -435,10 +709,14 @@ export function App() {
         version={authStatus.version}
         initialError={authError}
         onSuccess={async () => {
-          const st = await api.authStatus();
-          setAuthStatus(st);
-          if (st.authenticated) {
-            await hydrateState(true);
+          try {
+            const st = await api.authStatus();
+            setAuthStatus(st);
+            if (st.authenticated) {
+              await hydrateState(true);
+            }
+          } catch (err) {
+            setBootError(err instanceof Error ? err.message : 'Failed to load workspace state');
           }
         }}
       />
@@ -456,6 +734,7 @@ export function App() {
 
   const shortWorkspace =
     state.workspace_root.split(/[/\\]/).filter(Boolean).slice(-1)[0] || state.workspace_root;
+  const showLogoutButton = !(authStatus.localhost && authStatus.auto_auth_localhost);
 
   return (
     <div className="h-dvh w-full flex overflow-hidden bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100">
@@ -472,7 +751,7 @@ export function App() {
             onSelectSession={handleSelectSession}
             onRenameSession={handleRenameSession}
             onDeleteSession={handleDeleteSession}
-            onRefreshTree={refreshTree}
+            onRefreshTree={() => refreshTree()}
             onOpenFolderBrowser={() => setActiveModal('folder')}
             onPreviewFile={(p) => setActiveModal({ preview: p })}
             onMentionFile={handleMentionFile}
@@ -500,7 +779,7 @@ export function App() {
               onSelectSession={handleSelectSession}
               onRenameSession={handleRenameSession}
               onDeleteSession={handleDeleteSession}
-              onRefreshTree={refreshTree}
+              onRefreshTree={() => refreshTree()}
               onOpenFolderBrowser={() => {
                 setMobileSidebarOpen(false);
                 setActiveModal('folder');
@@ -541,10 +820,10 @@ export function App() {
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
                     <span className="text-xs sm:text-sm font-semibold tracking-tight truncate">
-                      {PROVIDER_META[activeProvider].short}
+                      {PROVIDER_META[effectiveProvider].short}
                     </span>
                     <span className="hidden sm:inline text-slate-400">·</span>
-                    <span className="hidden sm:inline text-xs font-mono text-slate-500 dark:text-slate-400 truncate max-w-44 lg:max-w-64">
+                    <span className="hidden sm:inline text-xs font-mono text-slate-500 dark:text-slate-400 truncate max-w-44 lg:max-w-60">
                       {state.active_model}
                     </span>
                   </div>
@@ -568,6 +847,24 @@ export function App() {
                 </button>
               )}
 
+              {/* Active Devices / Presence Badge */}
+              <button
+                type="button"
+                onClick={() => setActiveModal('devices')}
+                className={`min-h-9 px-2.5 rounded-xl border text-xs font-medium flex items-center gap-1.5 cursor-pointer transition ${
+                  localLock
+                    ? 'border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-300'
+                    : 'border-transparent hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300'
+                }`}
+                title="Active Devices, Running Sessions & Local GPU Lock"
+              >
+                <MonitorSmartphone className="w-4 h-4 shrink-0" />
+                <span className="hidden sm:inline">
+                  {presenceDevicesCount}
+                  {localLock ? ' · Local Busy' : ''}
+                </span>
+              </button>
+
               <button
                 type="button"
                 onClick={() => setMobileControlsOpen((v) => !v)}
@@ -583,12 +880,25 @@ export function App() {
 
               <button
                 type="button"
+                onClick={() => setActiveModal('skills')}
+                className="hidden sm:flex min-h-10 px-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 items-center gap-1.5 text-xs font-medium cursor-pointer"
+                title="Manage Local Agent Skills (SKILL.md)"
+              >
+                <BookOpen className="w-4 h-4 text-indigo-400" />
+                <span className="hidden xl:inline">Skills</span>
+                <span className="px-1.5 py-0.5 rounded-full bg-indigo-500/15 text-indigo-500 dark:text-indigo-300 text-[10px] font-mono">
+                  {state.enabled_skills_count ?? 0}
+                </span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setActiveModal('connect')}
-                className="min-h-10 px-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5 text-xs font-medium cursor-pointer"
+                className="min-h-10 px-2 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5 text-xs font-medium cursor-pointer"
                 title="Tailscale URL & Phone QR Pairing"
               >
                 <Wifi className="w-4 h-4" />
-                <span className="hidden xl:inline">Tailscale QR</span>
+                <span className="hidden 2xl:inline">Tailscale QR</span>
               </button>
 
               <button
@@ -604,7 +914,7 @@ export function App() {
                 type="button"
                 onClick={() => setActiveModal('settings')}
                 className="min-h-10 min-w-10 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center text-slate-600 dark:text-slate-300 cursor-pointer"
-                title="5-Provider & Agent Settings"
+                title="Providers, Web Search & Agent Settings"
               >
                 <Settings className="w-4 h-4" />
               </button>
@@ -626,12 +936,12 @@ export function App() {
                     ? 'bg-indigo-500/15 text-indigo-500 dark:text-indigo-400'
                     : 'hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300'
                 }`}
-                title="Toggle Live Inspector"
+                title="Toggle Live Inspector (Working Memory, DAG & Evidence)"
               >
                 <PanelRight className="w-4 h-4" />
               </button>
 
-              {!authStatus.localhost && (
+              {showLogoutButton && (
                 <button
                   type="button"
                   onClick={handleLogout}
@@ -650,42 +960,68 @@ export function App() {
               mobileControlsOpen ? 'flex' : 'hidden md:flex'
             } flex-wrap items-center gap-2 px-3 sm:px-4 py-2 border-t border-slate-200/80 dark:border-slate-800/80 bg-slate-50/70 dark:bg-slate-900/50 text-xs`}
           >
-            {/* Provider switcher */}
+            {/* Segmented Light / Deep Assistant Mode Pill (per-session) */}
+            <div className="inline-flex p-0.5 rounded-lg bg-slate-200/80 dark:bg-slate-950 border border-slate-300/70 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => patchSession({ assistant_mode: 'light' }, 'Light Assistant Mode')}
+                className={`h-7 px-2.5 rounded-md text-xs font-medium flex items-center gap-1 transition cursor-pointer ${
+                  effectiveAssistantMode === 'light'
+                    ? 'bg-white dark:bg-slate-800 text-sky-600 dark:text-sky-300 shadow-xs'
+                    : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                }`}
+                title="Light Assistant: Fast direct responses + tools + optional Critic"
+              >
+                <Zap className="w-3 h-3" />
+                Light
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  patchSession({ assistant_mode: 'deep' }, 'Deep Assistant Mode (Auto Critic ∞)')
+                }
+                className={`h-7 px-2.5 rounded-md text-xs font-medium flex items-center gap-1 transition cursor-pointer ${
+                  effectiveAssistantMode === 'deep'
+                    ? 'bg-indigo-600 text-white shadow-xs'
+                    : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                }`}
+                title="Deep Assistant: Full planning DAG + auto-enabled Critic with unlimited retries until done"
+              >
+                <Layers className="w-3 h-3" />
+                Deep
+              </button>
+            </div>
+
+            {/* Provider switcher (per-session) */}
             <div className="flex items-center gap-1.5">
               <Cpu className="w-3.5 h-3.5 text-slate-400 shrink-0" />
               <select
-                value={activeProvider}
-                onChange={(e) =>
-                  patchQuick(
-                    { active_provider: e.target.value as ProviderKind },
-                    `Switched provider to ${PROVIDER_META[e.target.value as ProviderKind].short}`
-                  )
-                }
+                value={effectiveProvider}
+                onChange={(e) => {
+                  const nextProv = e.target.value as ProviderKind;
+                  patchSession(
+                    { provider: nextProv },
+                    `This chat → ${PROVIDER_META[nextProv].short}`
+                  );
+                }}
                 className="h-8 px-2 rounded-lg bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-800 text-xs"
                 aria-label="Provider"
               >
                 {(Object.keys(PROVIDER_META) as ProviderKind[]).map((k) => (
                   <option key={k} value={k}>
-                    {PROVIDER_META[k].short}
+                    {PROVIDER_META[k].short} {PROVIDER_META[k].isLocal ? '(Local)' : '(Cloud)'}
                   </option>
                 ))}
               </select>
             </div>
 
-            {/* Active model selector */}
+            {/* Active model selector (per-session) */}
             <select
               value={state.active_model}
               onChange={(e) =>
-                patchQuick(
-                  {
-                    provider_updates: {
-                      [activeProvider]: { model: e.target.value },
-                    },
-                  },
-                  `Model → ${e.target.value}`
-                )
+                patchSession({ model: e.target.value }, `This chat model → ${e.target.value}`)
               }
-              className="h-8 px-2 rounded-lg bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-800 text-xs font-mono max-w-44 sm:max-w-56"
+              className="h-8 px-2 rounded-lg bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-800 text-xs font-mono max-w-44 sm:max-w-52"
               aria-label="Model"
             >
               {activeModels.map((m) => (
@@ -695,14 +1031,12 @@ export function App() {
               ))}
             </select>
 
-            {/* Context Mode */}
+            {/* Context Mode (per-session) */}
             <div className="flex items-center gap-1">
               <Gauge className="w-3.5 h-3.5 text-slate-400" />
               <select
-                value={state.config.context_mode}
-                onChange={(e) =>
-                  patchQuick({ context_mode: e.target.value as ContextMode })
-                }
+                value={effectiveContextMode}
+                onChange={(e) => patchSession({ context_mode: e.target.value as ContextMode })}
                 className="h-8 px-2 rounded-lg bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-800 text-xs"
                 aria-label="Context Mode"
               >
@@ -712,13 +1046,13 @@ export function App() {
               </select>
             </div>
 
-            {/* Safety Mode */}
+            {/* Safety Mode (global) */}
             <div className="flex items-center gap-1">
               <Shield className="w-3.5 h-3.5 text-slate-400" />
               <select
                 value={state.config.safety_mode}
                 onChange={(e) =>
-                  patchQuick({ safety_mode: e.target.value as SafetyMode })
+                  patchGlobalQuick({ safety_mode: e.target.value as SafetyMode })
                 }
                 className="h-8 px-2 rounded-lg bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-800 text-xs"
                 aria-label="Safety Mode"
@@ -729,11 +1063,62 @@ export function App() {
               </select>
             </div>
 
+            {/* Critic Toggle (Locked AUTO ∞ in Deep Mode, Toggleable in Light Mode) */}
+            <button
+              type="button"
+              disabled={effectiveAssistantMode === 'deep'}
+              onClick={() =>
+                patchSession(
+                  { critic_enabled: !effectiveCriticEnabled },
+                  !effectiveCriticEnabled
+                    ? 'Light-Mode Critic ON (retries until satisfied)'
+                    : 'Light-Mode Critic OFF'
+                )
+              }
+              title={
+                effectiveAssistantMode === 'deep'
+                  ? 'Critic is always auto-enabled in Deep Assistant mode with unlimited retries until satisfied or stopped.'
+                  : 'Toggle optional Critic verification in Light Assistant mode'
+              }
+              className={`h-8 px-2.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition ${
+                effectiveAssistantMode === 'deep'
+                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 cursor-default'
+                  : effectiveCriticEnabled
+                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 cursor-pointer'
+                    : 'border-slate-300 dark:border-slate-800 bg-white dark:bg-slate-950 text-slate-500 cursor-pointer'
+              }`}
+            >
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              {effectiveAssistantMode === 'deep'
+                ? 'Critic AUTO (∞)'
+                : `Critic ${effectiveCriticEnabled ? 'ON' : 'OFF'}`}
+            </button>
+
+            {/* Web Search ON/OFF Toggle (per-session) */}
+            <button
+              type="button"
+              onClick={() =>
+                patchSession(
+                  { web_enabled: !effectiveWebEnabled },
+                  !effectiveWebEnabled ? 'Internet Search ON' : 'Internet Search OFF'
+                )
+              }
+              className={`h-8 px-2.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition cursor-pointer ${
+                effectiveWebEnabled
+                  ? 'border-sky-500/40 bg-sky-500/15 text-sky-600 dark:text-sky-300'
+                  : 'border-slate-300 dark:border-slate-800 bg-white dark:bg-slate-950 text-slate-500'
+              }`}
+              title={`Toggle web_search & fetch_url (backend: ${state.config.web?.backend ?? 'duck_duck_go'})`}
+            >
+              <Globe className="w-3.5 h-3.5" />
+              Web {effectiveWebEnabled ? 'ON' : 'OFF'}
+            </button>
+
             {/* Thinking Toggle */}
             <button
               type="button"
               onClick={() =>
-                patchQuick({ enable_thinking: !state.config.agents.enable_thinking })
+                patchGlobalQuick({ enable_thinking: !state.config.agents.enable_thinking })
               }
               className={`h-8 px-2.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition cursor-pointer ${
                 state.config.agents.enable_thinking
@@ -742,37 +1127,29 @@ export function App() {
               }`}
             >
               <Brain className="w-3.5 h-3.5" />
-              Thinking {state.config.agents.enable_thinking ? 'ON' : 'OFF'}
+              Think {state.config.agents.enable_thinking ? 'ON' : 'OFF'}
             </button>
 
-            {/* Critic Toggle */}
-            <button
-              type="button"
-              onClick={() =>
-                patchQuick({ critic_enabled: !state.config.agents.critic_enabled })
-              }
-              className={`h-8 px-2.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition cursor-pointer ${
-                state.config.agents.critic_enabled
-                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-600 dark:text-emerald-300'
-                  : 'border-slate-300 dark:border-slate-800 bg-white dark:bg-slate-950 text-slate-500'
-              }`}
-            >
-              <CheckCircle2 className="w-3.5 h-3.5" />
-              Critic {state.config.agents.critic_enabled ? 'ON' : 'OFF'}
-            </button>
-
-            {/* Workspace Root Picker Pill */}
+            {/* Workspace Root Picker Pill (per-session) */}
             <button
               type="button"
               onClick={() => setActiveModal('folder')}
-              className="h-8 px-2.5 rounded-lg border border-slate-300 dark:border-slate-800 bg-white dark:bg-slate-950 hover:border-sky-500/60 text-xs font-mono text-slate-600 dark:text-slate-300 flex items-center gap-1.5 max-w-48 cursor-pointer"
-              title={state.workspace_root}
+              className="h-8 px-2.5 rounded-lg border border-slate-300 dark:border-slate-800 bg-white dark:bg-slate-950 hover:border-sky-500/60 text-xs font-mono text-slate-600 dark:text-slate-300 flex items-center gap-1.5 max-w-44 cursor-pointer"
+              title={`Session workspace: ${state.workspace_root}`}
             >
               <FolderOpen className="w-3.5 h-3.5 text-amber-400 shrink-0" />
               <span className="truncate">{shortWorkspace}</span>
             </button>
 
             {/* Mobile-only extras inside Quick Controls */}
+            <button
+              type="button"
+              onClick={() => setActiveModal('skills')}
+              className="sm:hidden h-8 px-2.5 rounded-lg border border-slate-300 dark:border-slate-800 bg-white dark:bg-slate-950 text-xs flex items-center gap-1.5 cursor-pointer"
+            >
+              <BookOpen className="w-3.5 h-3.5 text-indigo-400" />
+              Skills ({state.enabled_skills_count ?? 0})
+            </button>
             <button
               type="button"
               onClick={() => setActiveModal('memory')}
@@ -789,7 +1166,7 @@ export function App() {
               {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
               {theme === 'dark' ? 'Light' : 'Dark'}
             </button>
-            {!authStatus.localhost && (
+            {showLogoutButton && (
               <button
                 type="button"
                 onClick={handleLogout}
@@ -816,12 +1193,18 @@ export function App() {
                 </div>
                 <div className="space-y-1.5">
                   <h1 className="text-xl sm:text-2xl font-semibold tracking-tight">
-                    Local-Agent-Rs Workspace
+                    Local-Agent-Rs v{state.version}
                   </h1>
                   <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 max-w-md mx-auto leading-relaxed">
-                    Connected to <strong className="text-slate-700 dark:text-slate-200">{authStatus.hostname}</strong>{' '}
-                    using <span className="font-mono text-indigo-500 dark:text-sky-300">{PROVIDER_META[activeProvider].short}</span>.
-                    Workspace: <span className="font-mono">{shortWorkspace}</span>.
+                    <strong>
+                      {effectiveAssistantMode === 'deep' ? 'Deep Assistant' : 'Light Assistant'}
+                    </strong>{' '}
+                    on <strong className="text-slate-700 dark:text-slate-200">{authStatus.hostname}</strong>{' '}
+                    via{' '}
+                    <span className="font-mono text-indigo-500 dark:text-sky-300">
+                      {PROVIDER_META[effectiveProvider].short}
+                    </span>
+                    . Workspace: <span className="font-mono">{shortWorkspace}</span>.
                   </p>
                 </div>
 
@@ -857,9 +1240,7 @@ export function App() {
                   <span className="truncate">{statusLine}</span>
                 </div>
                 {waitSeconds >= 2 && (
-                  <span className="font-mono text-[11px] shrink-0 opacity-80">
-                    {waitSeconds}s
-                  </span>
+                  <span className="font-mono text-[11px] shrink-0 opacity-80">{waitSeconds}s</span>
                 )}
               </div>
             )}
@@ -877,7 +1258,7 @@ export function App() {
           )}
         </main>
 
-        {/* Composer + Inline Redirect + F5 Live Telemetry Footer */}
+        {/* Composer + Inline Redirect + Live Telemetry Footer */}
         <footer className="shrink-0 border-t border-slate-200 dark:border-slate-800/90 bg-white/95 dark:bg-slate-950/95 backdrop-blur-md px-3 sm:px-6 pt-2.5 safe-pb">
           <div className="max-w-3xl mx-auto space-y-2">
             {/* Lightweight Inline Redirect Bar while running */}
@@ -911,7 +1292,7 @@ export function App() {
                         if (e.key === 'Enter') handleRedirect();
                         if (e.key === 'Escape') setShowRedirect(false);
                       }}
-                      placeholder="Steer the active run without aborting (e.g. 'focus only on auth.rs')..."
+                      placeholder="Steer the active run without aborting..."
                       autoFocus
                       className="flex-1 px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-900 border border-sky-500/50 text-xs focus:outline-none"
                     />
@@ -951,7 +1332,7 @@ export function App() {
                     handleSend();
                   }
                 }}
-                placeholder="Ask, @file, or run commands…"
+                placeholder="Ask anything, @file, or /skill <name>…"
                 className="flex-1 resize-none overflow-y-hidden bg-transparent px-2.5 py-2 text-sm leading-6 text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none min-h-10 max-h-40"
               />
               <button
@@ -966,7 +1347,7 @@ export function App() {
               </button>
             </div>
 
-            {/* F5 Live Telemetry Footer */}
+            {/* Live Telemetry Footer */}
             <div className="flex items-center justify-between flex-wrap gap-x-3 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400 px-1">
               <div className="flex items-center gap-2 min-w-0">
                 <span className="font-mono">
@@ -1039,30 +1420,90 @@ export function App() {
         <SettingsModal
           state={state}
           onClose={() => setActiveModal(null)}
-          onSaved={(next) => {
-            setState(next);
+          onSaved={async () => {
+            await hydrateState(false);
             showToast('Settings saved');
           }}
         />
       )}
-      {activeModal === 'memory' && <MemoryModal onClose={() => setActiveModal(null)} />}
+      {activeModal === 'memory' && (
+        <MemoryModal
+          sessionId={state.active_session_id}
+          onClose={() => setActiveModal(null)}
+        />
+      )}
       {activeModal === 'connect' && <ConnectModal onClose={() => setActiveModal(null)} />}
+      {activeModal === 'skills' && (
+        <SkillsModal
+          sessionId={state.active_session_id}
+          onClose={() => setActiveModal(null)}
+          onInsertSkillCommand={handleInsertSkillCommand}
+          onSkillsChanged={() => {
+            hydrateState(false).catch(() => {});
+          }}
+        />
+      )}
+      {activeModal === 'devices' && (
+        <DevicesModal
+          currentClientId={clientIdRef.current}
+          onClose={() => setActiveModal(null)}
+          onSelectSession={handleSelectSession}
+          onRefreshMainState={() => {
+            hydrateState(false).catch(() => {});
+          }}
+        />
+      )}
       {activeModal === 'folder' && (
         <FolderBrowserModal
           currentRoot={state.workspace_root}
+          sessionId={state.active_session_id}
           onClose={() => setActiveModal(null)}
           onSelected={(next) => {
             setState(next);
-            refreshTree();
-            showToast(`Workspace → ${next.workspace_root}`);
+            refreshTree(state.active_session_id);
+            showToast(`This chat workspace → ${next.workspace_root}`);
           }}
         />
       )}
       {activeModal && typeof activeModal === 'object' && 'preview' in activeModal && (
         <FilePreviewModal
           filePath={activeModal.preview}
+          sessionId={state.active_session_id}
           onClose={() => setActiveModal(null)}
           onMention={handleMentionFile}
+        />
+      )}
+      {busyConflict && (
+        <LocalBusyModal
+          conflict={busyConflict.conflict}
+          onClose={() => {
+            setPrompt(busyConflict.pendingPrompt);
+            setBusyConflict(null);
+          }}
+          onSwitchCloud={async (provider) => {
+            const pending = busyConflict.pendingPrompt;
+            const ok = await patchSession(
+              { provider },
+              `Switched this chat to ${PROVIDER_META[provider].short}`
+            );
+            if (!ok) {
+              throw new Error(`Could not switch this chat to ${PROVIDER_META[provider].short}.`);
+            }
+            setBusyConflict(null);
+            handleSend(pending);
+          }}
+          onRetry={() => {
+            const pending = busyConflict.pendingPrompt;
+            setBusyConflict(null);
+            handleSend(pending);
+          }}
+          onForceReleaseAndRetry={async () => {
+            const pending = busyConflict.pendingPrompt;
+            await api.releaseLocalLock();
+            setLocalLock(null);
+            setBusyConflict(null);
+            handleSend(pending);
+          }}
         />
       )}
 

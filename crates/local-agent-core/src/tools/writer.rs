@@ -25,7 +25,11 @@ pub fn resolve_write_target(
     }
     let allowed = allowed_write_roots(workspace_roots, output_dir);
     let target = guard_path(trimmed, &allowed)?;
-    if target.file_name().and_then(|s| s.to_str()) == Some(SCRATCHPAD_NAME) {
+    if target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(SCRATCHPAD_NAME))
+    {
         return Err(GuardError::InvalidTraversal(
             "Direct writes to scratchpad.md are forbidden; use update_scratchpad instead."
                 .to_string(),
@@ -120,12 +124,20 @@ pub fn write_file(
     };
 
     match res {
-        Ok(()) => Ok(json!({
-            "ok": true,
-            "path": target.to_string_lossy(),
-            "mode": if append { "appended" } else { "created/overwritten" },
-            "bytes_written": content.len(),
-        })),
+        Ok(()) => {
+            let words_written = content.split_whitespace().count();
+            let total_file_words = std::fs::read_to_string(&target)
+                .map(|s| s.split_whitespace().count())
+                .unwrap_or(words_written);
+            Ok(json!({
+                "ok": true,
+                "path": target.to_string_lossy(),
+                "mode": if append { "appended" } else { "created/overwritten" },
+                "bytes_written": content.len(),
+                "words_written": words_written,
+                "total_file_words": total_file_words,
+            }))
+        }
         Err(err) => Ok(json!({"ok": false, "error": err.to_string()})),
     }
 }

@@ -8,30 +8,43 @@ export type ProviderKind =
 export type ContextMode = 'low' | 'normal' | 'high';
 export type SafetyMode = 'safe' | 'auto' | 'strict';
 export type ClassifierMode = 'auto' | 'always_plan' | 'direct_only';
+export type AssistantMode = 'light' | 'deep';
+export type WebSearchBackend = 'duck_duck_go' | 'searxng' | 'gemini_grounding';
+export type LocalLockPolicy = 'active_run_with_grace' | 'strict_tab_lock';
 export type SubtaskStatus = 'pending' | 'running' | 'done' | 'failed';
 export type Role = 'system' | 'user' | 'assistant' | 'tool';
 
 export const PROVIDER_META: Record<
   ProviderKind,
-  { label: string; short: string; editableUrl: boolean; urlPlaceholder: string; needsKey?: boolean }
+  {
+    label: string;
+    short: string;
+    editableUrl: boolean;
+    urlPlaceholder: string;
+    needsKey?: boolean;
+    isLocal: boolean;
+  }
 > = {
   magnitude: {
     label: 'Magnitude',
     short: 'Magnitude',
     editableUrl: true,
     urlPlaceholder: 'http://127.0.0.1:10100/inference/v1',
+    isLocal: true,
   },
   openai_compatible: {
     label: 'LM Studio / OpenAI-Compat',
     short: 'LM Studio',
     editableUrl: true,
     urlPlaceholder: 'http://127.0.0.1:1234/v1',
+    isLocal: true,
   },
   ollama: {
     label: 'Local Ollama',
     short: 'Ollama',
     editableUrl: true,
     urlPlaceholder: 'http://127.0.0.1:11434',
+    isLocal: true,
   },
   openrouter: {
     label: 'OpenRouter',
@@ -39,6 +52,7 @@ export const PROVIDER_META: Record<
     editableUrl: true,
     urlPlaceholder: 'https://openrouter.ai/api/v1',
     needsKey: true,
+    isLocal: false,
   },
   gemini: {
     label: 'Google Gemini',
@@ -46,6 +60,7 @@ export const PROVIDER_META: Record<
     editableUrl: false,
     urlPlaceholder: 'https://generativelanguage.googleapis.com/v1beta',
     needsKey: true,
+    isLocal: false,
   },
 };
 
@@ -59,8 +74,25 @@ export interface ProviderSettings {
   app_name?: string | null;
 }
 
+export interface WebConfig {
+  enabled: boolean;
+  backend: WebSearchBackend;
+  searxng_url: string;
+  gemini_grounding_model: string;
+  max_results: number;
+  fetch_timeout_secs: number;
+  max_fetch_chars: number;
+}
+
+export interface SkillsConfig {
+  enabled: boolean;
+  max_catalog_entries: number;
+  disabled_skills: string[];
+}
+
 export interface AppConfig {
   active_provider: ProviderKind;
+  assistant_mode: AssistantMode;
   context_mode: ContextMode;
   safety_mode: SafetyMode;
   workspace: {
@@ -89,20 +121,98 @@ export interface AppConfig {
     max_subtasks: number;
     plan_approval: boolean | null;
     critic_enabled: boolean;
+    light_critic_max_retries: number;
     max_subtask_retries: number;
     critic_temperature: number;
     max_turns_direct: number;
     max_turns_subtask: number;
+    auto_summarize_turns: boolean;
+    max_output_tokens_override: number | null;
+    observation_offload_bytes: number;
     ollama_embeddings: boolean;
     debug_level: number;
   };
+  web: WebConfig;
+  skills: SkillsConfig;
   providers: Record<ProviderKind, ProviderSettings>;
   server: {
     bind_host: string;
     port: number;
     access_token: string;
     auto_auth_localhost: boolean;
+    local_lock_policy: LocalLockPolicy;
+    local_lock_grace_secs: number;
   };
+}
+
+export interface SessionOverrides {
+  workspace_root?: string | null;
+  provider?: ProviderKind | null;
+  model?: string | null;
+  assistant_mode?: AssistantMode | null;
+  context_mode?: ContextMode | null;
+  critic_enabled?: boolean | null;
+  web_enabled?: boolean | null;
+}
+
+export interface SkillSummary {
+  name: string;
+  description: string;
+  source: string;
+  path: string;
+  enabled: boolean;
+  has_scripts: boolean;
+  has_references: boolean;
+}
+
+export interface SkillDetail {
+  summary: SkillSummary;
+  body: string;
+  references: string[];
+  scripts: string[];
+}
+
+export interface LocalLockConflict {
+  session_id: string;
+  session_title: string;
+  device_label: string;
+  provider: ProviderKind;
+  model: string;
+  state: 'running' | 'grace_period' | 'tab_locked';
+  running_for_secs: number;
+  grace_remaining_secs?: number | null;
+  policy: LocalLockPolicy;
+}
+
+export interface RunningSessionInfo {
+  session_id: string;
+  session_title: string;
+  run_id: string;
+  workspace_root: string;
+  provider: ProviderKind;
+  model: string;
+  assistant_mode: AssistantMode;
+  awaiting_hitl: boolean;
+  elapsed_secs: number;
+}
+
+export interface ConnectedDeviceView {
+  client_id: string;
+  peer_ip: string;
+  device_label: string;
+  session_id: string;
+  session_title: string;
+  session_status: string;
+  holds_local_lock: boolean;
+  last_seen_secs_ago: number;
+}
+
+export interface PresenceSnapshot {
+  devices: ConnectedDeviceView[];
+  running_sessions: RunningSessionInfo[];
+  local_lock: LocalLockConflict | null;
+  local_lock_policy: LocalLockPolicy;
+  local_lock_grace_secs: number;
 }
 
 export interface Subtask {
@@ -155,6 +265,9 @@ export interface AgentBusMessage {
 
 export interface ScratchpadSnapshot {
   goal: string;
+  rolling_summary: string;
+  continuity_ledger: string;
+  pinned_facts: string[];
   plan: Subtask[];
   files: string[];
   discoveries: string[];
@@ -267,6 +380,15 @@ export interface DaemonStateResponse {
   context_window: number;
   saved_models: Record<ProviderKind, string[]>;
   scratchpad: ScratchpadSnapshot;
+  session_overrides: SessionOverrides;
+  effective_provider: ProviderKind;
+  effective_assistant_mode: AssistantMode;
+  effective_context_mode: ContextMode;
+  effective_critic_enabled: boolean;
+  effective_web_enabled: boolean;
+  local_lock: LocalLockConflict | null;
+  connected_devices_count: number;
+  enabled_skills_count: number;
   sessions: SessionSummary[];
   version: string;
 }
@@ -328,6 +450,8 @@ export type AgentEvent =
       needs_replan: boolean;
     }
   | { type: 'scratchpad_updated'; scratchpad: ScratchpadSnapshot }
+  | { type: 'context_compacted'; rolling_summary_chars: number; masked_observations: number }
+  | { type: 'skill_loaded'; name: string; source: string }
   | { type: 'interrupted'; message: string }
   | { type: 'error'; error: string }
   | {
@@ -401,4 +525,11 @@ export type TimelineItem =
       needsReplan: boolean;
     }
   | { id: string; kind: 'notification'; title: string; message: string }
+  | {
+      id: string;
+      kind: 'context_compacted';
+      rollingSummaryChars: number;
+      maskedObservations: number;
+    }
+  | { id: string; kind: 'skill_loaded'; name: string; source: string }
   | { id: string; kind: 'banner'; level: 'info' | 'warning' | 'error'; message: string };

@@ -4,6 +4,7 @@ pub mod guard;
 pub mod memory;
 pub mod notify;
 pub mod shell;
+pub mod web;
 pub mod writer;
 
 use crate::types::ToolCall;
@@ -26,6 +27,9 @@ pub const PLANNER_TOOL_NAMES: &[&str] = &[
     "ask_user",
 ];
 
+pub const PLANNER_WEB_TOOL_NAMES: &[&str] = &["web_search"];
+pub const PLANNER_SKILL_TOOL_NAMES: &[&str] = &["load_skill", "search_skills"];
+
 pub const CRITIC_TOOL_NAMES: &[&str] = &[
     "stat_file",
     "read_file",
@@ -40,8 +44,14 @@ pub fn is_mutating_tool(name: &str) -> bool {
     MUTATING_TOOL_NAMES.contains(&name)
 }
 
-/// Single source of truth for all 13 tool JSON schemas exposed to LLMs.
+/// Core 13 workspace tool schemas (kept exact for compatibility; use `tools_schema_for`
+/// to include dynamic Web and Skills tools when enabled).
 pub fn tools_schema(subset: ToolSubset) -> Vec<Value> {
+    tools_schema_for(subset, false, false)
+}
+
+/// Dynamic tool schema builder: omits disabled Web / Skills tools so zero schema tokens are wasted.
+pub fn tools_schema_for(subset: ToolSubset, web_enabled: bool, skills_enabled: bool) -> Vec<Value> {
     let all = vec![
         json!({
             "type": "function",
@@ -150,13 +160,13 @@ pub fn tools_schema(subset: ToolSubset) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "write_file",
-                "description": "Create or overwrite a file inside the allowed workspace or output directory (subdirectories created automatically).",
+                "description": "Create, overwrite, or append to a file inside the allowed workspace or output directory (subdirectories created automatically). Set append=true to build long documents/chapters incrementally without hitting output limits. Returns words_written and total_file_words.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "path": {"type": "string", "description": "File path relative to workspace root (or filename)"},
-                        "content": {"type": "string", "description": "Full text content to write"},
-                        "append": {"type": "boolean", "description": "Append instead of overwrite"}
+                        "content": {"type": "string", "description": "Text content to write or append"},
+                        "append": {"type": "boolean", "description": "Append to existing file instead of overwriting"}
                     },
                     "required": ["path", "content"]
                 }
@@ -212,11 +222,14 @@ pub fn tools_schema(subset: ToolSubset) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "update_scratchpad",
-                "description": "Save critical insights, decisions, variable names, and notes/reminders to your scratchpad.",
+                "description": "Update working memory: maintain a structured continuity_ledger (story bible, character states, plot beats, research notes), pin non-negotiable facts, or save discoveries and reminders.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "key_discoveries": {"type": "string", "description": "New facts, constraints, or architecture details"},
+                        "continuity_ledger": {"type": "string", "description": "Structured running state (characters, plot summary, research facts, progress) to remember across turns/chapters"},
+                        "replace_ledger": {"type": "boolean", "description": "If true, replace continuity_ledger with this updated version; if false, append to it"},
+                        "pinned_facts": {"type": "string", "description": "A hard user constraint or key fact to pin permanently"},
+                        "key_discoveries": {"type": "string", "description": "New facts, findings, or architecture details"},
                         "notes": {"type": "string", "description": "Important reminders or next steps"}
                     }
                 }
@@ -238,6 +251,70 @@ pub fn tools_schema(subset: ToolSubset) -> Vec<Value> {
         }),
     ];
 
+    let mut all = all;
+    if web_enabled {
+        all.push(json!({
+            "type": "function",
+            "function": {
+                "name": "web_search",
+                "description": "Search the internet and return fast pre-indexed titles, URLs, and concise snippets (no full-page scraping). Use this first for up-to-date facts or research.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Focused web search query"},
+                        "max_results": {"type": "integer", "description": "Optional number of results (1-12, default 6)"}
+                    },
+                    "required": ["query"]
+                }
+            }
+        }));
+        all.push(json!({
+            "type": "function",
+            "function": {
+                "name": "fetch_url",
+                "description": "Fetch a specific webpage URL and extract clean Markdown locally. Provide focus_query so only the most relevant excerpts enter context on long pages.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string", "description": "Target http:// or https:// URL to read"},
+                        "focus_query": {"type": "string", "description": "Optional specific question or keywords to filter relevant sections from long pages"}
+                    },
+                    "required": ["url"]
+                }
+            }
+        }));
+    }
+    if skills_enabled {
+        all.push(json!({
+            "type": "function",
+            "function": {
+                "name": "load_skill",
+                "description": "Load the full SKILL.md playbook instructions (and list bundled references/scripts) for an installed local Agent Skill.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "Exact skill name from the Available Local Skills catalog or search_skills"}
+                    },
+                    "required": ["name"]
+                }
+            }
+        }));
+        all.push(json!({
+            "type": "function",
+            "function": {
+                "name": "search_skills",
+                "description": "Search all installed local Agent Skills by keyword when looking for a specialized workflow not listed in the top catalog.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "Keywords describing the task or domain"}
+                    },
+                    "required": ["query"]
+                }
+            }
+        }));
+    }
+
     match subset {
         ToolSubset::All => all,
         ToolSubset::PlannerReadOnly => all
@@ -245,7 +322,11 @@ pub fn tools_schema(subset: ToolSubset) -> Vec<Value> {
             .filter(|t| {
                 t["function"]["name"]
                     .as_str()
-                    .map(|n| PLANNER_TOOL_NAMES.contains(&n))
+                    .map(|n| {
+                        PLANNER_TOOL_NAMES.contains(&n)
+                            || (web_enabled && PLANNER_WEB_TOOL_NAMES.contains(&n))
+                            || (skills_enabled && PLANNER_SKILL_TOOL_NAMES.contains(&n))
+                    })
                     .unwrap_or(false)
             })
             .collect(),
@@ -395,14 +476,19 @@ pub fn summarize_tool_result(name: &str, result: &Value) -> String {
             )
         }
         "stat_file" => format!(
-            "stat_file({}) -> {}B, {} lines",
+            "stat_file({}) -> {}B, {} lines, {} words",
             result.get("path").and_then(Value::as_str).unwrap_or(""),
             result.get("size_bytes").and_then(Value::as_u64).unwrap_or(0),
             result
                 .get("total_lines")
                 .and_then(Value::as_u64)
                 .map(|n| n.to_string())
-                .unwrap_or_else(|| "?".into())
+                .unwrap_or_else(|| "?".into()),
+            result
+                .get("word_count")
+                .and_then(Value::as_u64)
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "?".into()),
         ),
         "read_file" | "read_file_lines" => {
             let content: String = result
@@ -420,9 +506,32 @@ pub fn summarize_tool_result(name: &str, result: &Value) -> String {
             )
         }
         "write_file" => format!(
-            "write_file -> {} ({}B)",
+            "write_file -> {} ({}B, +{} words, total {} words)",
             result.get("path").and_then(Value::as_str).unwrap_or(""),
-            result.get("bytes_written").and_then(Value::as_u64).unwrap_or(0)
+            result.get("bytes_written").and_then(Value::as_u64).unwrap_or(0),
+            result.get("words_written").and_then(Value::as_u64).unwrap_or(0),
+            result.get("total_file_words").and_then(Value::as_u64).unwrap_or(0),
+        ),
+        "web_search" => format!(
+            "web_search({}) -> {} results [{}]",
+            result.get("query").and_then(Value::as_str).unwrap_or(""),
+            result.get("count").and_then(Value::as_u64).unwrap_or(0),
+            result.get("backend").and_then(Value::as_str).unwrap_or("web"),
+        ),
+        "fetch_url" => format!(
+            "fetch_url({}) -> {} chars ({})",
+            result.get("url").and_then(Value::as_str).unwrap_or(""),
+            result.get("total_chars").and_then(Value::as_u64).unwrap_or(0),
+            result.get("title").and_then(Value::as_str).unwrap_or("page"),
+        ),
+        "load_skill" => format!(
+            "load_skill({}) -> loaded",
+            result.get("name").and_then(Value::as_str).unwrap_or("")
+        ),
+        "search_skills" => format!(
+            "search_skills({}) -> {} matches",
+            result.get("query").and_then(Value::as_str).unwrap_or(""),
+            result.get("count").and_then(Value::as_u64).unwrap_or(0),
         ),
         "edit_file_lines" => format!(
             "edit_file_lines({}) -> lines {}-{}",

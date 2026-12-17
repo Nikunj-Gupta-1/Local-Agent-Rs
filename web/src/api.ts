@@ -6,12 +6,18 @@ import type {
   DaemonStateResponse,
   FilePreviewResponse,
   HitlResponse,
+  LocalLockConflict,
   MemoryItem,
+  PresenceSnapshot,
   ProviderKind,
   ServerInfo,
+  SessionOverrides,
   SessionRecord,
   SessionSummary,
+  SkillDetail,
+  SkillSummary,
   TreeNode,
+  WebSearchBackend,
 } from './types';
 
 async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
@@ -27,9 +33,20 @@ async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
     throw new AuthError('Unauthorized');
   }
   const text = await resp.text();
-  const data = text ? JSON.parse(text) : {};
+  let data: Record<string, unknown> = {};
+  if (text) {
+    try {
+      data = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      if (!resp.ok) {
+        throw new Error(text.slice(0, 200) || `HTTP ${resp.status}`);
+      }
+      throw new Error(`Invalid JSON response from server (HTTP ${resp.status})`);
+    }
+  }
   if (!resp.ok) {
-    throw new Error(data.error || `HTTP ${resp.status}`);
+    const errMsg = typeof data.error === 'string' ? data.error : `HTTP ${resp.status}`;
+    throw new Error(errMsg);
   }
   return data as T;
 }
@@ -38,6 +55,69 @@ export class AuthError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'AuthError';
+  }
+}
+
+export class LocalModelBusyError extends Error {
+  lock: LocalLockConflict;
+  constructor(message: string, lock: LocalLockConflict) {
+    super(message);
+    this.name = 'LocalModelBusyError';
+    this.lock = lock;
+  }
+}
+
+async function consumeSseStream(
+  resp: Response,
+  onEvent: (ev: AgentEvent) => void
+): Promise<void> {
+  if (!resp.body) {
+    throw new Error('Empty response stream');
+  }
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder('utf-8', { fatal: false });
+  let buffer = '';
+
+  const drainFrames = (flushFinal: boolean) => {
+    const normalized = buffer.replace(/\r\n/g, '\n');
+    const parts = normalized.split('\n\n');
+    buffer = flushFinal ? '' : (parts.pop() ?? '');
+
+    for (const frame of parts) {
+      if (!frame.trim()) continue;
+      const dataLines: string[] = [];
+      for (const line of frame.split('\n')) {
+        if (line.startsWith(':')) continue; // SSE keepalive comment
+        if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).trimStart());
+        }
+      }
+      if (dataLines.length === 0) continue;
+      const payload = dataLines.join('\n').trim();
+      if (!payload) continue;
+      try {
+        const ev = JSON.parse(payload) as AgentEvent;
+        onEvent(ev);
+      } catch {
+        // Ignore non-JSON keepalive lines
+      }
+    }
+  };
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        buffer += decoder.decode();
+        drainFrames(true);
+        break;
+      }
+      buffer += decoder.decode(value, { stream: true });
+      drainFrames(false);
+    }
+  } finally {
+    reader.releaseLock();
   }
 }
 
@@ -57,8 +137,9 @@ export const api = {
     return apiJson('/v1/auth/logout', { method: 'POST' });
   },
 
-  getState(): Promise<DaemonStateResponse> {
-    return apiJson('/v1/state');
+  getState(sessionId?: string): Promise<DaemonStateResponse> {
+    const q = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
+    return apiJson(`/v1/state${q}`);
   },
 
   getServerInfo(): Promise<ServerInfo> {
@@ -79,6 +160,16 @@ export const api = {
     });
   },
 
+  patchSessionSettings(
+    sessionId: string,
+    patch: SessionOverrides
+  ): Promise<DaemonStateResponse> {
+    return apiJson(`/v1/sessions/${encodeURIComponent(sessionId)}/settings`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+  },
+
   testProvider(body: {
     provider: ProviderKind;
     url?: string;
@@ -91,6 +182,125 @@ export const api = {
     });
   },
 
+  testWebSearch(body: {
+    backend?: WebSearchBackend;
+    searxng_url?: string;
+    gemini_grounding_model?: string;
+    gemini_api_key?: string;
+    query?: string;
+  }): Promise<{
+    ok?: boolean;
+    backend?: string;
+    results?: Array<{ title: string; url: string; snippet: string }>;
+    answer?: string;
+    error?: string;
+    latency_ms?: number;
+  }> {
+    return apiJson('/v1/web/test', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  },
+
+  // ── Skills Management ──
+  listSkills(sessionId?: string): Promise<{
+    ok: boolean;
+    enabled: boolean;
+    skills_dir: string;
+    skills: SkillSummary[];
+  }> {
+    const q = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
+    return apiJson(`/v1/skills${q}`);
+  },
+
+  getSkill(name: string, sessionId?: string): Promise<{ ok: boolean; skill: SkillDetail }> {
+    const q = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
+    return apiJson(`/v1/skills/${encodeURIComponent(name)}${q}`);
+  },
+
+  importSkill(
+    source: string,
+    sessionId?: string
+  ): Promise<{
+    ok: boolean;
+    imported_count: number;
+    imported: SkillSummary[];
+    auto_disabled_count: number;
+    skills: SkillSummary[];
+  }> {
+    const q = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
+    return apiJson(`/v1/skills/import${q}`, {
+      method: 'POST',
+      body: JSON.stringify({ source }),
+    });
+  },
+
+  toggleSkill(
+    name: string,
+    enabled: boolean,
+    sessionId?: string
+  ): Promise<{ ok: boolean; skills: SkillSummary[] }> {
+    const q = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
+    return apiJson(`/v1/skills/${encodeURIComponent(name)}${q}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled }),
+    });
+  },
+
+  deleteSkill(
+    name: string,
+    sessionId?: string
+  ): Promise<{ ok: boolean; skills: SkillSummary[] }> {
+    const q = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
+    return apiJson(`/v1/skills/${encodeURIComponent(name)}${q}`, {
+      method: 'DELETE',
+    });
+  },
+
+  // ── Multi-Device Presence & Local Lock ──
+  presenceHeartbeat(
+    clientId: string,
+    sessionId: string
+  ): Promise<{
+    ok: boolean;
+    local_lock: LocalLockConflict | null;
+    connected_devices_count: number;
+    running_sessions_count: number;
+  }> {
+    return apiJson('/v1/presence/heartbeat', {
+      method: 'POST',
+      body: JSON.stringify({ client_id: clientId, session_id: sessionId }),
+    });
+  },
+
+  presenceLeaveBeacon(clientId: string): void {
+    const payload = JSON.stringify({ client_id: clientId });
+    if (navigator.sendBeacon) {
+      navigator.sendBeacon('/v1/presence/leave', new Blob([payload], { type: 'text/plain' }));
+    } else {
+      fetch('/v1/presence/leave', {
+        method: 'POST',
+        credentials: 'same-origin',
+        keepalive: true,
+        headers: { 'Content-Type': 'application/json' },
+        body: payload,
+      }).catch(() => {});
+    }
+  },
+
+  getPresence(): Promise<{ ok: boolean; presence: PresenceSnapshot }> {
+    return apiJson('/v1/presence');
+  },
+
+  releaseLocalLock(): Promise<{ ok: boolean; released: boolean }> {
+    return apiJson('/v1/local-lock/release', { method: 'POST' });
+  },
+
+  forceStopLocalLock(): Promise<{ ok: boolean; stopped_session_id: string | null }> {
+    return apiJson('/v1/local-lock/force-stop', { method: 'POST' });
+  },
+
+  // ── HITL & Run Controls ──
   respondHitl(actionId: string, body: HitlResponse): Promise<{ ok: boolean }> {
     return apiJson(`/v1/actions/${encodeURIComponent(actionId)}/respond`, {
       method: 'POST',
@@ -98,11 +308,22 @@ export const api = {
     });
   },
 
-  interruptRun(): Promise<{ ok: boolean }> {
+  interruptRun(sessionId?: string): Promise<{ ok: boolean }> {
+    if (sessionId) {
+      return apiJson(`/v1/sessions/${encodeURIComponent(sessionId)}/interrupt`, {
+        method: 'POST',
+      });
+    }
     return apiJson('/v1/runs/interrupt', { method: 'POST' });
   },
 
-  redirectRun(feedback: string): Promise<{ ok: boolean }> {
+  redirectRun(feedback: string, sessionId?: string): Promise<{ ok: boolean }> {
+    if (sessionId) {
+      return apiJson(`/v1/sessions/${encodeURIComponent(sessionId)}/redirect`, {
+        method: 'POST',
+        body: JSON.stringify({ feedback }),
+      });
+    }
     return apiJson('/v1/runs/redirect', {
       method: 'POST',
       body: JSON.stringify({ feedback }),
@@ -143,36 +364,57 @@ export const api = {
     });
   },
 
-  getWorkspaceTree(maxDepth = 4, maxNodes = 600): Promise<{ root: string; nodes: TreeNode[] }> {
-    return apiJson(`/v1/workspace/tree?max_depth=${maxDepth}&max_nodes=${maxNodes}`);
+  getWorkspaceTree(
+    maxDepth = 4,
+    maxNodes = 600,
+    sessionId?: string
+  ): Promise<{ root: string; nodes: TreeNode[] }> {
+    const qs = new URLSearchParams({
+      max_depth: String(maxDepth),
+      max_nodes: String(maxNodes),
+    });
+    if (sessionId) qs.set('session_id', sessionId);
+    return apiJson(`/v1/workspace/tree?${qs.toString()}`);
   },
 
-  previewFile(path: string, maxBytes = 128_000): Promise<FilePreviewResponse> {
-    return apiJson(
-      `/v1/workspace/preview?path=${encodeURIComponent(path)}&max_bytes=${maxBytes}`
-    );
+  previewFile(
+    path: string,
+    maxBytes = 128_000,
+    sessionId?: string
+  ): Promise<FilePreviewResponse> {
+    const qs = new URLSearchParams({
+      path,
+      max_bytes: String(maxBytes),
+    });
+    if (sessionId) qs.set('session_id', sessionId);
+    return apiJson(`/v1/workspace/preview?${qs.toString()}`);
   },
 
-  browseDirectories(path?: string): Promise<BrowseResponse> {
-    const q = path ? `?path=${encodeURIComponent(path)}` : '';
-    return apiJson(`/v1/workspace/browse${q}`);
+  browseDirectories(path?: string, sessionId?: string): Promise<BrowseResponse> {
+    const qs = new URLSearchParams();
+    if (path) qs.set('path', path);
+    if (sessionId) qs.set('session_id', sessionId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return apiJson(`/v1/workspace/browse${suffix}`);
   },
 
-  setWorkspaceRoot(path: string): Promise<DaemonStateResponse> {
+  setWorkspaceRoot(path: string, sessionId?: string): Promise<DaemonStateResponse> {
     return apiJson('/v1/workspace/root', {
       method: 'POST',
-      body: JSON.stringify({ path }),
+      body: JSON.stringify(sessionId ? { path, session_id: sessionId } : { path }),
     });
   },
 
   listMemory(params?: {
     q?: string;
     scope?: 'project' | 'all';
+    sessionId?: string;
     limit?: number;
   }): Promise<{ count: number; items: MemoryItem[] }> {
     const qs = new URLSearchParams();
     if (params?.q) qs.set('q', params.q);
     if (params?.scope) qs.set('scope', params.scope);
+    if (params?.sessionId) qs.set('session_id', params.sessionId);
     if (params?.limit) qs.set('limit', String(params.limit));
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return apiJson(`/v1/memory${suffix}`);
@@ -184,10 +426,13 @@ export const api = {
     });
   },
 
-  clearMemory(scope: 'project' | 'all' = 'project'): Promise<{ ok: boolean; deleted: number }> {
+  clearMemory(
+    scope: 'project' | 'all' = 'project',
+    sessionId?: string
+  ): Promise<{ ok: boolean; deleted: number }> {
     return apiJson('/v1/memory/clear', {
       method: 'POST',
-      body: JSON.stringify({ scope }),
+      body: JSON.stringify(sessionId ? { scope, session_id: sessionId } : { scope }),
     });
   },
 
@@ -197,6 +442,7 @@ export const api = {
   async streamRun(
     prompt: string,
     sessionId: string | undefined,
+    clientId: string | undefined,
     onEvent: (ev: AgentEvent) => void,
     signal?: AbortSignal
   ): Promise<void> {
@@ -207,70 +453,71 @@ export const api = {
         'Content-Type': 'application/json',
         Accept: 'text/event-stream',
       },
-      body: JSON.stringify({ prompt, session_id: sessionId }),
+      body: JSON.stringify({ prompt, session_id: sessionId, client_id: clientId }),
       signal,
     });
 
     if (resp.status === 401) {
       throw new AuthError('Unauthorized');
     }
+    if (resp.status === 409) {
+      const txt = await resp.text();
+      try {
+        const parsed = JSON.parse(txt) as {
+          code?: string;
+          error?: string;
+          lock?: LocalLockConflict;
+        };
+        if (parsed.code === 'local_model_busy' && parsed.lock) {
+          throw new LocalModelBusyError(
+            parsed.error || 'Local model is currently in use.',
+            parsed.lock
+          );
+        }
+        throw new Error(parsed.error || 'HTTP 409 Conflict');
+      } catch (e) {
+        if (e instanceof LocalModelBusyError) throw e;
+        throw new Error(txt || 'HTTP 409 Conflict');
+      }
+    }
     if (!resp.ok) {
       const txt = await resp.text();
       let msg = `HTTP ${resp.status}`;
       try {
-        msg = JSON.parse(txt).error || msg;
+        msg = (JSON.parse(txt) as { error?: string }).error || msg;
       } catch {
         if (txt) msg = txt;
       }
       throw new Error(msg);
     }
-    if (!resp.body) {
-      throw new Error('Empty response stream');
+
+    await consumeSseStream(resp, onEvent);
+  },
+
+  /**
+   * Reconnect to an already-running session's SSE event stream (for mobile lock/reload recovery).
+   */
+  async subscribeSessionEvents(
+    sessionId: string,
+    onEvent: (ev: AgentEvent) => void,
+    signal?: AbortSignal
+  ): Promise<boolean> {
+    const resp = await fetch(`/v1/sessions/${encodeURIComponent(sessionId)}/events`, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: { Accept: 'text/event-stream' },
+      signal,
+    });
+    if (resp.status === 404) {
+      return false;
     }
-
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder('utf-8', { fatal: false });
-    let buffer = '';
-
-    const drainFrames = (flushFinal: boolean) => {
-      const normalized = buffer.replace(/\r\n/g, '\n');
-      const parts = normalized.split('\n\n');
-      buffer = flushFinal ? '' : (parts.pop() ?? '');
-
-      for (const frame of parts) {
-        if (!frame.trim()) continue;
-        const dataLines: string[] = [];
-        for (const line of frame.split('\n')) {
-          if (line.startsWith(':')) continue; // SSE keepalive comment
-          if (line.startsWith('data:')) {
-            dataLines.push(line.slice(5).trimStart());
-          }
-        }
-        if (dataLines.length === 0) continue;
-        const payload = dataLines.join('\n').trim();
-        if (!payload) continue;
-        try {
-          const ev = JSON.parse(payload) as AgentEvent;
-          onEvent(ev);
-        } catch {
-          // Ignore non-JSON keepalive lines
-        }
-      }
-    };
-
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) {
-          buffer += decoder.decode();
-          drainFrames(true);
-          break;
-        }
-        buffer += decoder.decode(value, { stream: true });
-        drainFrames(false);
-      }
-    } finally {
-      reader.releaseLock();
+    if (resp.status === 401) {
+      throw new AuthError('Unauthorized');
     }
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}`);
+    }
+    await consumeSseStream(resp, onEvent);
+    return true;
   },
 };

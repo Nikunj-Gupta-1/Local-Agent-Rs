@@ -1,11 +1,11 @@
 use crate::context::{compute_safe_max_tokens, fit_messages_to_budget};
 use crate::providers::{ChatRequest, LlmProvider};
-use crate::tools::{parse_tool_call_args, tools_schema, ToolSubset};
+use crate::tools::{parse_tool_call_args, tools_schema_for, ToolSubset};
 use crate::types::{AgentEvent, ChatMessage, ProviderChunk, Subtask, SubtaskStatus, ToolCall};
 use futures_util::StreamExt;
 use regex::Regex;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::LazyLock;
 use tokio::sync::mpsc;
@@ -15,14 +15,16 @@ static THINK_BLOCK_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)<think>.*?</think>").expect("valid think regex"));
 
 const PLANNER_SYSTEM_PROMPT: &str = "\
-You are the PlannerAgent in a multi-agent engineering system (working alongside ExecutorAgent and CriticAgent).
-Your job is to inspect the request, check for missing critical requirements or workspace constraints, and decompose work into an accurate dependency DAG.
+You are the PlannerAgent in a general-purpose multi-agent assistant (working alongside ExecutorAgent and CriticAgent).
+You plan ANY complex task: long-form creative/non-fiction writing, web research reports, document analysis, personal/project planning, automation, or software tasks.
 
 Guidelines:
-- You have read-only discovery tools (list_dir, find_similar_files, search_in_files, stat_file, read_file, recall_memory) and ask_user.
-- Only call tools if the workspace snapshot or request lacks critical details needed to plan accurately; otherwise output the JSON plan directly.
-- If the request is genuinely missing mandatory choices (e.g., ambiguous target file, unknown format when explicitly unspecified), call ask_user BEFORE locking in the plan.
-- Break complex requests into 1–{max_subtasks} atomic, self-contained subtasks with explicit `depends_on` IDs.
+- You have read-only discovery tools (list_dir, find_similar_files, search_in_files, stat_file, read_file, recall_memory, ask_user, and when enabled: web_search, load_skill, search_skills).
+- Only call tools if critical workspace/web details are missing; otherwise output the JSON plan directly.
+- If the request is genuinely missing mandatory user choices, call ask_user BEFORE locking in the plan.
+- Break requests into 1–{max_subtasks} atomic, self-contained subtasks with explicit `depends_on` IDs (strictly acyclic DAG).
+- For LONG-FORM WRITING (e.g., 2,000+ word chapters, stories, reports): NEVER cram the whole piece into one subtask! Decompose into: (1) Outline beats & pin constraints in scratchpad, (2..N-1) Write individual scenes/sections (~800–1,200 words each) incrementally via `write_file(..., append=true)` and update `continuity_ledger` in scratchpad after each section, (N) Final word-count (`stat_file`) & continuity verification.
+- For WEB RESEARCH: Decompose into (1) `web_search` discovery, (2) targeted `fetch_url(url, focus_query)` on top authoritative sources, (3) synthesize cited final deliverable.
 - Include exact verified file paths in subtask `scope` (never invent unverified paths).
 - Return ONLY a valid JSON object:
 {
@@ -210,11 +212,12 @@ pub fn extract_json_plan(raw: &str) -> Option<PlanResult> {
         return None;
     }
 
-    // Prune references to non-existent subtask IDs so malformed small-model DAGs never deadlock.
+    // Prune references to non-existent subtask IDs and break any circular dependency cycles.
     let valid_ids: HashSet<usize> = subtasks.iter().map(|s| s.id).collect();
     for st in &mut subtasks {
-        st.depends_on.retain(|d| valid_ids.contains(d));
+        st.depends_on.retain(|d| valid_ids.contains(d) && *d != st.id);
     }
+    break_dependency_cycles(&mut subtasks);
 
     let complexity = data
         .get("complexity")
@@ -232,6 +235,47 @@ pub fn extract_json_plan(raw: &str) -> Option<PlanResult> {
         reasoning,
         subtasks,
     })
+}
+
+/// Remove back-edges from `depends_on` using DFS coloring so circular small-model DAGs never deadlock.
+fn break_dependency_cycles(subtasks: &mut [Subtask]) {
+    let id_to_idx: HashMap<usize, usize> = subtasks
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.id, i))
+        .collect();
+    let mut state = vec![0u8; subtasks.len()]; // 0 = unvisited, 1 = visiting, 2 = done
+
+    fn dfs(
+        u: usize,
+        subtasks: &mut [Subtask],
+        id_to_idx: &HashMap<usize, usize>,
+        state: &mut [u8],
+    ) {
+        state[u] = 1;
+        let deps = subtasks[u].depends_on.clone();
+        let mut kept = Vec::with_capacity(deps.len());
+        for d in deps {
+            if let Some(&v) = id_to_idx.get(&d) {
+                if state[v] == 1 {
+                    // Back-edge creates a cycle — drop it cleanly
+                    continue;
+                }
+                if state[v] == 0 {
+                    dfs(v, subtasks, id_to_idx, state);
+                }
+                kept.push(d);
+            }
+        }
+        subtasks[u].depends_on = kept;
+        state[u] = 2;
+    }
+
+    for i in 0..subtasks.len() {
+        if state[i] == 0 {
+            dfs(i, subtasks, &id_to_idx, &mut state);
+        }
+    }
 }
 
 pub struct PlannerAgent {
@@ -256,6 +300,8 @@ impl PlannerAgent {
         scratchpad_context: &str,
         memory_context: &str,
         enable_discovery_tools: bool,
+        web_enabled: bool,
+        skills_enabled: bool,
         context_window: usize,
         event_tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
@@ -274,7 +320,7 @@ impl PlannerAgent {
         if context_window <= 16_384 {
             sys_msg.push_str(&format!(
                 "\nContext constraint: Target model has a tight {context_window}-token window. \
-                 Keep each subtask small, focused on 1-2 files max, and avoid unnecessary subtasks."
+                 Keep each subtask small, focused, and easy to verify."
             ));
         }
 
@@ -282,7 +328,7 @@ impl PlannerAgent {
             format!("User Request:\n{user_request}"),
             format!("Top-Level Workspace Snapshot:\n{workspace_snapshot}"),
             format!(
-                "Current Scratchpad Context:\n{}",
+                "Current Working Memory / Scratchpad:\n{}",
                 if scratchpad_context.trim().is_empty() {
                     "(nothing done yet)"
                 } else {
@@ -300,7 +346,11 @@ impl PlannerAgent {
         ];
 
         let planner_tools = if enable_discovery_tools {
-            Some(tools_schema(ToolSubset::PlannerReadOnly))
+            Some(tools_schema_for(
+                ToolSubset::PlannerReadOnly,
+                web_enabled,
+                skills_enabled,
+            ))
         } else {
             None
         };

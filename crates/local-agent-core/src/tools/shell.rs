@@ -3,6 +3,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -74,12 +75,68 @@ fn spawn_shell_command(cmd: &str, cwd: &Path) -> std::io::Result<tokio::process:
         .current_dir(cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .kill_on_drop(true);
     command.spawn()
 }
 
+fn kill_process_tree(pid: Option<u32>) {
+    let Some(pid) = pid else {
+        return;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &format!("-{pid}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+async fn read_stream_capped<R: AsyncRead + Unpin>(
+    reader: Option<R>,
+    max_bytes: usize,
+) -> (Vec<u8>, bool) {
+    let Some(mut r) = reader else {
+        return (Vec::new(), false);
+    };
+    let mut out = Vec::with_capacity(max_bytes.min(16_384));
+    let mut buf = [0u8; 4096];
+    let mut truncated = false;
+    loop {
+        match r.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() < max_bytes {
+                    let take = n.min(max_bytes - out.len());
+                    out.extend_from_slice(&buf[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (out, truncated)
+}
+
 /// Execute a shell command safely in `cwd` (always workspace root!) with blocked-pattern checks,
-/// `kill_on_drop(true)`, timeout enforcement, and instant `CancellationToken` abort.
+/// process-tree cleanup on timeout/cancel, capped stdout/stderr RAM, and instant `CancellationToken` abort.
 pub async fn run_command(
     cmd: &str,
     cwd: &Path,
@@ -99,7 +156,7 @@ pub async fn run_command(
 
     let start = Instant::now();
     let clean_cwd = strip_windows_verbatim(cwd.to_path_buf());
-    let child = match spawn_shell_command(cmd, &clean_cwd) {
+    let mut child = match spawn_shell_command(cmd, &clean_cwd) {
         Ok(c) => c,
         Err(err) => {
             return json!({
@@ -112,11 +169,25 @@ pub async fn run_command(
         }
     };
 
-    let output_fut = child.wait_with_output();
+    let pid = child.id();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let byte_cap = max_output_chars.saturating_mul(4).saturating_add(65_536).min(2 * 1024 * 1024);
+
+    let wait_all = async {
+        let (status_res, (out_bytes, out_cap), (err_bytes, err_cap)) = tokio::join!(
+            child.wait(),
+            read_stream_capped(stdout_pipe, byte_cap),
+            read_stream_capped(stderr_pipe, byte_cap),
+        );
+        (status_res, out_bytes, out_cap, err_bytes, err_cap)
+    };
     let timeout_dur = Duration::from_secs(timeout_secs.max(1));
 
     tokio::select! {
+        biased;
         _ = cancel.cancelled() => {
+            kill_process_tree(pid);
             json!({
                 "ok": false,
                 "cancelled": true,
@@ -126,16 +197,16 @@ pub async fn run_command(
                 "duration_ms": start.elapsed().as_millis() as u64,
             })
         }
-        res = tokio::time::timeout(timeout_dur, output_fut) => {
+        res = tokio::time::timeout(timeout_dur, wait_all) => {
             let duration_ms = start.elapsed().as_millis() as u64;
             match res {
-                Ok(Ok(output)) => {
-                    let full_stdout = String::from_utf8_lossy(&output.stdout);
-                    let full_stderr = String::from_utf8_lossy(&output.stderr);
-                    let stdout_truncated = full_stdout.chars().count() > max_output_chars;
+                Ok((Ok(status), out_bytes, out_cap, err_bytes, err_cap)) => {
+                    let full_stdout = String::from_utf8_lossy(&out_bytes);
+                    let full_stderr = String::from_utf8_lossy(&err_bytes);
+                    let stdout_truncated = out_cap || full_stdout.chars().count() > max_output_chars;
                     let stdout: String = full_stdout.chars().take(max_output_chars).collect();
                     let stderr: String = full_stderr.chars().take(max_output_chars).collect();
-                    let exit_code = output.status.code().unwrap_or(-1);
+                    let exit_code = status.code().unwrap_or(-1);
 
                     json!({
                         "ok": true,
@@ -145,23 +216,29 @@ pub async fn run_command(
                         "stderr": stderr,
                         "exit_code": exit_code,
                         "duration_ms": duration_ms,
-                        "truncated": stdout_truncated,
+                        "truncated": stdout_truncated || err_cap,
                     })
                 }
-                Ok(Err(err)) => json!({
-                    "ok": false,
-                    "cmd": cmd,
-                    "error": err.to_string(),
-                    "exit_code": -1,
-                    "duration_ms": duration_ms,
-                }),
-                Err(_) => json!({
-                    "ok": false,
-                    "cmd": cmd,
-                    "error": format!("Command timed out after {timeout_secs}s"),
-                    "exit_code": -1,
-                    "duration_ms": duration_ms,
-                }),
+                Ok((Err(err), ..)) => {
+                    kill_process_tree(pid);
+                    json!({
+                        "ok": false,
+                        "cmd": cmd,
+                        "error": err.to_string(),
+                        "exit_code": -1,
+                        "duration_ms": duration_ms,
+                    })
+                }
+                Err(_) => {
+                    kill_process_tree(pid);
+                    json!({
+                        "ok": false,
+                        "cmd": cmd,
+                        "error": format!("Command timed out after {timeout_secs}s"),
+                        "exit_code": -1,
+                        "duration_ms": duration_ms,
+                    })
+                }
             }
         }
     }

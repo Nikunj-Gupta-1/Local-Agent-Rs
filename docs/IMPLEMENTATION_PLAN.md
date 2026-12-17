@@ -132,6 +132,44 @@ Build **`Local-Agent-Rs`** as a clean-slate, high-performance Rust AI agent plat
 
 ---
 
+## Version 1.5 Architecture & Design Rationale (Completed & Verified)
+
+Version 1.5 expands `Local-Agent-Rs` from a coding-centric single-user workspace into a **general-purpose, multi-device personal assistant** engineered specifically for local LLM constraints (KV-cache sensitivity, finite VRAM, smaller context/output budgets) while seamlessly combining cloud models when desired.
+
+### 1. Why 2 General-Purpose Modes (`Light` & `Deep`) Replaced Auto-Classification
+- **Problem in v1.0:** Prompts were coding-biased and an automatic classifier guessed whether to plan or answer directly. Creative writing (e.g., 3,000-word chapters) or open-ended research either triggered fragile plans with a hard-coded `.min(2)` retry cap or stopped with placeholder stubs when output tokens ran out.
+- **v1.5 Solution:**
+  - **Light Assistant (`prompts/system_light.txt`):** Minimal general-purpose tool-aware prompt, direct execution, and an optional **Critic toggle** (OFF by default; retries until Critic accepts or user stops, with optional cap in Settings).
+  - **Deep Assistant (`prompts/system_deep.txt`):** General-purpose `PlannerAgent` DAG (with DFS cycle breaking), **Critic auto-enabled**, and a **pure unbounded `Executor ↔ Critic` retry loop** (no retry limit; never auto-replans unless Critic explicitly returns `needs_replan: true` or the user submits redirection feedback).
+
+### 2. Why KV-Cache-Friendly Context Engineering + Rolling Working Memory
+- **Problem in v1.0:** Injecting mutable scratchpad/memory text into the top `System` message invalidated local GPU KV-cache prefixes every turn, causing slow full-prompt reprefills; meanwhile long multi-chapter/multi-turn tasks lost earlier continuity once old messages were pruned.
+- **v1.5 Solution:**
+  - **Static Prefix (`System`):** Contains only the base prompt, workspace roots, and static capped enabled skills catalog — 100% cacheable across turns.
+  - **Tail `<working_memory>` Injection:** Appended right before the active turn/subtask, containing **Pinned Facts** (append-only hard constraints), **Rolling Summary**, replaceable **Continuity Ledger** (story/project state, characters, open threads), **Plan Progress**, **Files**, **Discoveries**, and **Evidence**.
+  - **Post-Turn/Subtask `ContextCompactor` (`compactor.rs`):** Runs after every Deep subtask and substantial/tool-using Light turn, checkpoints working memory into SQLite (`sessions.db`: `scratchpad_json`, `overrides_json`) and `<data_dir>/scratchpads/<session_id>.md`, and pairs with an atomic 2-turn verbatim sliding window (`SessionHistory::recent_turns_window`).
+  - **Reversible Observation Masking (`context.rs`):** Large stale tool results offload to `<data_dir>/observations/<session_id>/obs_<ts>_<seq>_<tool>.txt` so context stays lean while remaining recoverable via `read_file_lines`.
+  - **Long-Form Output Guarantees:** Raised output token profiles (`Low 4k / Normal 8k / High 16k` + override), true `finish_reason` detection (`length`/`MAX_TOKENS`), automatic continuation on length cutoffs (up to 3×), and `words_written`/`total_file_words`/`word_count` telemetry on `write_file`/`stat_file`.
+
+### 3. Why Two-Stage Internet Search with Zero Extra Accounts (`tools/web.rs`)
+- **Problem:** Raw web scraping wastes thousands of tokens on navigation/boilerplate, while paid search APIs (Tavily, Brave, Jina) add external account dependencies.
+- **v1.5 Solution:**
+  - **Stage 1 (`web_search`):** Lightweight pre-indexed snippets from **DuckDuckGo** (free default + Lite fallback), **SearXNG / RustXNG** (self-hosted local URL), or **Gemini Google Search Grounding** (reuses the user's already-configured Gemini API key).
+  - **Stage 2 (`fetch_url(url, focus_query?)`):** Pure-Rust HTML-to-Markdown (`scraper` + `htmd`), focus-query paragraph ranking, disk offloading for large pages, and **DNS-pinned, redirect-hop-safe SSRF protection** (`Policy::none()`, validates every hop up to 5 and pins resolved socket addresses to defeat DNS rebinding; blocks loopback, RFC1918, `0.0.0.0/8`, CGNAT/Tailscale `100.64.0.0/10`, link-local, IPv6 ULA/NAT64/translated/site-local).
+
+### 4. Why `agentskills.io` `SKILL.md` with 3-Stage Progressive Disclosure (`skills.rs`)
+- **Problem:** Loading dozens of community skills eagerly bloats local model system prompts.
+- **v1.5 Solution:** Global (`<data_dir>/skills/`) + project (`<workspace>/.skills/`) discovery with 4 starter skills (`long-form-writer`, `deep-researcher`, `document-analyst`, `skill-creator`) and a pure-Rust GitHub tarball importer (`flate2` + `tar`, protected against tar-slip, symlinks, entry-count bombs, and size bombs). Stage 1 shows a capped 1-line catalog (`max_catalog_entries`, auto-disabling extras beyond 5 on bulk imports); Stage 2 loads full playbooks via `load_skill` / `search_skills` / `/skill <name>`; Stage 3 reads `references/` and runs `scripts/` strictly behind existing HITL approvals.
+
+### 5. Why Per-Session Isolation + `LocalGpuLock` with Grace Window (`presence.rs`, `engine.rs`, `routes.rs`)
+- **Problem:** Multiple devices sharing one host previously shared a single mutable workspace root, provider/model, and active run slot — causing one user to disrupt another's work or crash local VRAM with overlapping local model runs.
+- **v1.5 Solution:**
+  - **Per-Session `SessionRuntime` Map:** Isolates history, scratchpad, workspace root, provider/model, assistant mode, Critic/Web toggles, HITL gate, and active run per `session_id` (persisted in `overrides_json`).
+  - **Cloud Concurrency + Local GPU Mutual Exclusion:** Cloud providers (`Gemini`, `OpenRouter`) run concurrently across sessions. Local providers (`Ollama`, `LM Studio`, `Magnitude`) acquire `LocalGpuLock` (`ActiveRunWithGrace` 120s default so multi-turn follow-ups aren't snatched mid-read, or optional `StrictTabLock`). Contention returns HTTP `409 Conflict` (`local_model_busy`) with a friendly modal to switch only that chat to a cloud model, wait/retry, or force-release.
+  - **Single-Pipeline Coalesced SSE Reconnect & Presence:** All run events flow through one fan-out task into a token-coalesced replay buffer + broadcast channel (`GET /v1/sessions/{id}/events`), eliminating lost tokens or HITL prompts after mobile lock/tab refresh. Heartbeats (`POST /v1/presence/heartbeat`) + `pagehide` leave beacons power the **Active Devices & Local Model Lock** control panel.
+
+---
+
 ## Appendix: Preserved macOS SwiftUI Plan (For Future Return)
 
 Whenever this repository is pulled back onto macOS, the original native SwiftUI macOS implementation (`macos/`, Swift 6 / macOS 14+) can be built directly on top of the exact same `/v1/*` API and `--port 0` sidecar handshake exposed by `local-agent-daemon`:

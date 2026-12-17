@@ -58,6 +58,12 @@ impl ProviderKind {
         !matches!(self, Self::Gemini)
     }
 
+    /// Local providers share local GPU/VRAM and use the mutually exclusive `LocalGpuLock`.
+    /// Cloud providers (`Gemini`, `Openrouter`) run concurrently across sessions.
+    pub fn is_local(self) -> bool {
+        matches!(self, Self::Ollama | Self::OpenaiCompatible | Self::Magnitude)
+    }
+
     pub fn endpoint_label(self) -> &'static str {
         match self {
             Self::Magnitude => "Magnitude URL:",
@@ -162,6 +168,166 @@ impl SafetyMode {
             _ => None,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssistantMode {
+    #[default]
+    Light,
+    Deep,
+}
+
+impl AssistantMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Deep => "deep",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Light => "Light Assistant",
+            Self::Deep => "Deep Assistant",
+        }
+    }
+
+    pub fn parse_lossy(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "light" | "direct" | "fast" | "direct_only" => Some(Self::Light),
+            "deep" | "plan" | "planning" | "always_plan" | "always" => Some(Self::Deep),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebSearchBackend {
+    #[default]
+    DuckDuckGo,
+    Searxng,
+    GeminiGrounding,
+}
+
+impl WebSearchBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DuckDuckGo => "duck_duck_go",
+            Self::Searxng => "searxng",
+            Self::GeminiGrounding => "gemini_grounding",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DuckDuckGo => "DuckDuckGo (Free)",
+            Self::Searxng => "SearXNG / RustXNG",
+            Self::GeminiGrounding => "Gemini Google Grounding",
+        }
+    }
+
+    pub fn parse_lossy(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ddg" | "duckduckgo" | "duck_duck_go" => Some(Self::DuckDuckGo),
+            "searxng" | "rustxng" | "xng" => Some(Self::Searxng),
+            "gemini" | "gemini_grounding" | "google" => Some(Self::GeminiGrounding),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalLockPolicy {
+    #[default]
+    ActiveRunWithGrace,
+    StrictTabLock,
+}
+
+impl LocalLockPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ActiveRunWithGrace => "active_run_with_grace",
+            Self::StrictTabLock => "strict_tab_lock",
+        }
+    }
+
+    pub fn parse_lossy(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "active_run_with_grace" | "grace" | "active" => Some(Self::ActiveRunWithGrace),
+            "strict_tab_lock" | "strict" | "tab" => Some(Self::StrictTabLock),
+            _ => None,
+        }
+    }
+}
+
+/// Per-session configuration overrides persisted in `sessions.db` so multiple
+/// devices/sessions can work independently on different folders, models, and modes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assistant_mode: Option<AssistantMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_mode: Option<ContextMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub critic_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillSummary {
+    pub name: String,
+    pub description: String,
+    pub source: String,
+    pub path: String,
+    pub enabled: bool,
+    pub has_scripts: bool,
+    pub has_references: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillDetail {
+    pub summary: SkillSummary,
+    pub body: String,
+    pub references: Vec<String>,
+    pub scripts: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalLockConflict {
+    pub session_id: String,
+    pub session_title: String,
+    pub device_label: String,
+    pub provider: ProviderKind,
+    pub model: String,
+    pub state: String,
+    pub running_for_secs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grace_remaining_secs: Option<u64>,
+    pub policy: LocalLockPolicy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunningSessionInfo {
+    pub session_id: String,
+    pub session_title: String,
+    pub run_id: String,
+    pub workspace_root: String,
+    pub provider: ProviderKind,
+    pub model: String,
+    pub assistant_mode: AssistantMode,
+    pub awaiting_hitl: bool,
+    pub elapsed_secs: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -451,9 +617,13 @@ impl HitlResponse {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ScratchpadSnapshot {
     pub goal: String,
+    pub rolling_summary: String,
+    pub continuity_ledger: String,
+    pub pinned_facts: Vec<String>,
     pub plan: Vec<Subtask>,
     pub files: Vec<String>,
     pub discoveries: Vec<String>,
@@ -555,6 +725,14 @@ pub enum AgentEvent {
     },
     ScratchpadUpdated {
         scratchpad: ScratchpadSnapshot,
+    },
+    ContextCompacted {
+        rolling_summary_chars: usize,
+        masked_observations: usize,
+    },
+    SkillLoaded {
+        name: String,
+        source: String,
     },
     Interrupted {
         message: String,

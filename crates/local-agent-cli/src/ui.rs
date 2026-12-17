@@ -1,5 +1,7 @@
 use local_agent_core::config::AppConfig;
-use local_agent_core::types::{AgentEvent, DiffPreview, SubtaskStatus, UsageMetrics};
+use local_agent_core::types::{
+    AgentEvent, AssistantMode, DiffPreview, SubtaskStatus, UsageMetrics,
+};
 use serde_json::Value;
 use std::io::{IsTerminal, Write};
 use std::process::Command;
@@ -77,16 +79,33 @@ pub fn print_banner(cfg: &AppConfig, session_id: &str, pal: AnsiPalette) {
         pal.dim("Session:"),
         pal.dim(session_id)
     );
+    let critic_label = match cfg.assistant_mode {
+        AssistantMode::Deep => "AUTO (∞)",
+        AssistantMode::Light => {
+            if cfg.agents.critic_enabled {
+                "on"
+            } else {
+                "off"
+            }
+        }
+    };
+    let web_label = if cfg.web.enabled {
+        format!("on ({})", cfg.web.backend.label())
+    } else {
+        "off".to_string()
+    };
     println!(
-        "  {} {}  |  {} {}  |  {} {}  |  {} {}",
+        "  {} {}  |  {} {}  |  {} {}  |  {} {}  |  {} {}",
+        pal.dim("Assistant:"),
+        pal.bold(cfg.assistant_mode.label()),
         pal.dim("Context:"),
         cfg.context_mode.label(),
         pal.dim("Safety:"),
         cfg.safety_mode.as_str(),
-        pal.dim("Thinking:"),
-        if cfg.agents.enable_thinking { "on" } else { "off" },
         pal.dim("Critic:"),
-        if cfg.agents.critic_enabled { "on" } else { "off" }
+        critic_label,
+        pal.dim("Web:"),
+        web_label
     );
     println!("  {} {}", pal.dim("Workspace:"), ws);
     println!("  {}", pal.dim("Type /help for commands, Ctrl+C to cancel a running turn."));
@@ -300,7 +319,13 @@ impl StreamRenderer {
                 self.close_open_streams();
                 println!("  {} {reason}", pal.yellow("[replan]"));
                 for st in subtasks {
-                    println!("    ○ [{}] {}", st.id, st.title);
+                    let badge = match st.status {
+                        SubtaskStatus::Pending => "○",
+                        SubtaskStatus::Running => "◐",
+                        SubtaskStatus::Done => "✓",
+                        SubtaskStatus::Failed => "✗",
+                    };
+                    println!("    {badge} [{}] {}", st.id, st.title);
                 }
             }
             AgentEvent::SubtaskStart { subtask } => {
@@ -373,11 +398,41 @@ impl StreamRenderer {
                 } else {
                     pal.yellow("RETRY/REPLAN")
                 };
+                let target_label = if *subtask_id == 0 {
+                    "direct".to_string()
+                } else {
+                    subtask_id.to_string()
+                };
                 println!(
                     "  {} [{}] attempt {attempt}: {verdict} — {reason}",
                     pal.bold("[critic]"),
-                    subtask_id
+                    target_label
                 );
+            }
+            AgentEvent::ContextCompacted {
+                rolling_summary_chars,
+                masked_observations,
+            } => {
+                self.close_open_streams();
+                println!(
+                    "{}",
+                    pal.dim(&format!(
+                        "  [memory] Rolling summary updated ({rolling_summary_chars} chars, {masked_observations} masked observation(s))"
+                    ))
+                );
+            }
+            AgentEvent::SkillLoaded { name, source } => {
+                self.close_open_streams();
+                println!(
+                    "  {} Loaded skill '{}' ({source})",
+                    pal.cyan("[skill]"),
+                    pal.bold(name)
+                );
+            }
+            AgentEvent::ToolApprovalRequired { .. }
+            | AgentEvent::PlanApprovalRequired { .. }
+            | AgentEvent::AskUser { .. } => {
+                self.close_open_streams();
             }
             AgentEvent::UserNotification { title, message } => {
                 self.close_open_streams();

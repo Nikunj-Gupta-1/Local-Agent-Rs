@@ -1,11 +1,12 @@
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
+use url::Url;
 use uuid::Uuid;
 
 pub const SESSION_COOKIE_NAME: &str = "local_agent_session";
@@ -89,13 +90,16 @@ pub fn is_loopback_peer_and_host(peer: Option<SocketAddr>, headers: &HeaderMap) 
     }
     if headers.contains_key("x-forwarded-for")
         || headers.contains_key("x-forwarded-host")
+        || headers.contains_key("x-forwarded-proto")
+        || headers.contains_key("x-real-ip")
         || headers.contains_key("forwarded")
         || headers.contains_key("tailscale-user-login")
     {
         return false;
     }
+    // Fail closed if Host header is missing (guards against HTTP/1.0 / proxy bypass)
     let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
-        return true;
+        return false;
     };
     let host_only = if let Some(rest) = host.strip_prefix('[') {
         rest.split(']').next().unwrap_or("")
@@ -126,13 +130,105 @@ pub fn is_authenticated_request(
     auth.auto_auth_localhost && is_loopback_peer_and_host(peer, headers)
 }
 
+/// Parse a `Host` header value into `(lowercase_host_without_brackets, optional_port)`.
+fn parse_host_and_port(raw_host: &str) -> Option<(String, Option<u16>)> {
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (addr, after) = rest.split_once(']')?;
+        let port = if let Some(p_str) = after.strip_prefix(':') {
+            Some(p_str.parse::<u16>().ok()?)
+        } else if after.is_empty() {
+            None
+        } else {
+            return None;
+        };
+        Some((addr.to_ascii_lowercase(), port))
+    } else if let Some((h, p_str)) = trimmed.rsplit_once(':') {
+        let port = p_str.parse::<u16>().ok()?;
+        Some((h.to_ascii_lowercase(), Some(port)))
+    } else {
+        Some((trimmed.to_ascii_lowercase(), None))
+    }
+}
+
+/// Guard mutating browser requests against drive-by cross-site & cross-port CSRF on localhost auto-auth / cookie auth.
+pub fn passes_csrf_check(auth: &AuthConfig, method: &Method, headers: &HeaderMap) -> bool {
+    if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        return true;
+    }
+    // Only exempt requests carrying a VALID Bearer token (cannot be forged by ambient browser cookies).
+    if let Some(bearer) = extract_bearer_token(headers)
+        && auth.matches(bearer)
+    {
+        return true;
+    }
+    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
+        && sfs.eq_ignore_ascii_case("cross-site")
+    {
+        return false;
+    }
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        // Fail closed on `Origin: null` (sandboxed iframe) or malformed Origin/Host headers!
+        let Ok(origin_url) = Url::parse(origin) else {
+            return false;
+        };
+        let Some(origin_host_raw) = origin_url.host_str() else {
+            return false;
+        };
+        let origin_host = origin_host_raw
+            .trim_matches(&['[', ']'][..])
+            .to_ascii_lowercase();
+        let origin_port = origin_url.port_or_known_default();
+
+        let Some(req_host_raw) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+            return false;
+        };
+        let Some((req_host, req_port_opt)) = parse_host_and_port(req_host_raw) else {
+            return false;
+        };
+        let req_port = req_port_opt.or_else(|| {
+            if origin_url.scheme() == "https" {
+                Some(443)
+            } else {
+                Some(80)
+            }
+        });
+        if origin_host != req_host || origin_port != req_port {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn build_session_cookie_header(token: &str, max_age_secs: i64) -> String {
     format!(
         "{SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age_secs}"
     )
 }
 
-/// Axum middleware enforcing Bearer token, HttpOnly session cookie, or (in `--serve` mode) loopback auto-auth.
+pub fn build_session_cookie_header_for(
+    headers: &HeaderMap,
+    token: &str,
+    max_age_secs: i64,
+) -> String {
+    let is_https = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|p| p.eq_ignore_ascii_case("https"));
+    if is_https {
+        format!(
+            "{SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age={max_age_secs}"
+        )
+    } else {
+        build_session_cookie_header(token, max_age_secs)
+    }
+}
+
+/// Axum middleware enforcing Bearer token, HttpOnly session cookie, or (in `--serve` mode) loopback auto-auth,
+/// plus cross-site CSRF protection on mutating requests.
 pub async fn require_auth(
     State(auth): State<AuthConfig>,
     req: Request,
@@ -142,15 +238,21 @@ pub async fn require_auth(
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ci| ci.0);
-    if is_authenticated_request(&auth, peer, req.headers()) {
-        next.run(req).await
-    } else {
-        (
+    if !is_authenticated_request(&auth, peer, req.headers()) {
+        return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "Unauthorized" })),
         )
-            .into_response()
+            .into_response();
     }
+    if !passes_csrf_check(&auth, req.method(), req.headers()) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "Cross-site request blocked (CSRF protection)" })),
+        )
+            .into_response();
+    }
+    next.run(req).await
 }
 
 /// Legacy single-token Bearer auth middleware (preserved for backwards compatibility).

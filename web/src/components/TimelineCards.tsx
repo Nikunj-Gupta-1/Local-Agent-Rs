@@ -20,6 +20,8 @@ import {
   Loader2,
   Send,
   FileDiff,
+  BookOpen,
+  Layers,
 } from 'lucide-react';
 import type { DiffPreview, HitlResponse, SubtaskStatus, TimelineItem } from '../types';
 import { MarkdownView } from './MarkdownView';
@@ -227,14 +229,18 @@ function ToolApprovalCard({
 }) {
   const [feedback, setFeedback] = useState('');
   const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
 
   async function act(approved: boolean) {
     setBusy(true);
+    setErr(null);
     try {
       await onRespond(item.actionId, {
         approved,
         feedback: approved ? null : feedback.trim() || null,
       });
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : 'Failed to submit approval');
     } finally {
       setBusy(false);
     }
@@ -273,6 +279,11 @@ function ToolApprovalCard({
 
       {item.status === 'pending' ? (
         <div className="mt-3 space-y-2.5">
+          {err && (
+            <div className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-lg px-2.5 py-1.5">
+              {err}
+            </div>
+          )}
           <input
             value={feedback}
             onChange={(e) => setFeedback(e.target.value)}
@@ -320,14 +331,18 @@ function PlanApprovalCard({
 }) {
   const [feedback, setFeedback] = useState('');
   const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
 
   async function act(approved: boolean) {
     setBusy(true);
+    setErr(null);
     try {
       await onRespond(item.actionId, {
         approved,
         feedback: approved ? null : feedback.trim() || null,
       });
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : 'Failed to submit plan response');
     } finally {
       setBusy(false);
     }
@@ -373,6 +388,11 @@ function PlanApprovalCard({
 
       {item.status === 'pending' && (
         <div className="mt-3 space-y-2">
+          {err && (
+            <div className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-lg px-2.5 py-1.5">
+              {err}
+            </div>
+          )}
           <input
             value={feedback}
             onChange={(e) => setFeedback(e.target.value)}
@@ -414,13 +434,17 @@ function AskUserCard({
 }) {
   const [answer, setAnswer] = useState('');
   const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
 
   async function submit() {
     const clean = answer.trim();
     if (!clean) return;
     setBusy(true);
+    setErr(null);
     try {
       await onRespond(item.actionId, { approved: true, answer: clean });
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : 'Failed to send answer');
     } finally {
       setBusy(false);
     }
@@ -435,25 +459,32 @@ function AskUserCard({
       <p className="mt-2 text-sm text-slate-800 dark:text-slate-100">{item.question}</p>
 
       {item.status === 'pending' ? (
-        <div className="mt-3 flex flex-col sm:flex-row gap-2">
-          <input
-            value={answer}
-            onChange={(e) => setAnswer(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') submit();
-            }}
-            placeholder="Type your answer..."
-            className="flex-1 px-3 py-2.5 rounded-xl bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500/50"
-          />
-          <button
-            type="button"
-            disabled={busy || !answer.trim()}
-            onClick={submit}
-            className="min-h-11 px-4 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
-          >
-            <Send className="w-3.5 h-3.5" />
-            Send Answer
-          </button>
+        <div className="mt-3 space-y-2">
+          {err && (
+            <div className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-lg px-2.5 py-1.5">
+              {err}
+            </div>
+          )}
+          <div className="flex flex-col sm:flex-row gap-2">
+            <input
+              value={answer}
+              onChange={(e) => setAnswer(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') submit();
+              }}
+              placeholder="Type your answer..."
+              className="flex-1 px-3 py-2.5 rounded-xl bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500/50"
+            />
+            <button
+              type="button"
+              disabled={busy || !answer.trim()}
+              onClick={submit}
+              className="min-h-11 px-4 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <Send className="w-3.5 h-3.5" />
+              Send Answer
+            </button>
+          </div>
         </div>
       ) : (
         <div className="mt-2 text-xs text-emerald-500 dark:text-emerald-400">
@@ -591,11 +622,37 @@ export function TimelineCard({ item, showThinking, onRespondHitl }: TimelineCard
           )}
           <div>
             <span className="font-semibold">
-              Critic [#{item.subtaskId} · attempt {item.attempt}]:{' '}
+              Critic [{item.subtaskId === 0 ? 'Direct Verification' : `#${item.subtaskId}`} · attempt{' '}
+              {item.attempt}]:{' '}
               {item.satisfied ? 'SATISFIED' : item.needsReplan ? 'REPLAN' : 'RETRY'}
             </span>
             <span className="ml-1.5 opacity-90">— {item.reason}</span>
           </div>
+        </div>
+      );
+
+    case 'context_compacted':
+      return (
+        <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 px-1">
+          <Layers className="w-3.5 h-3.5 text-teal-400 shrink-0" />
+          <span>
+            Working memory compacted ({item.rollingSummaryChars.toLocaleString()} chars summary
+            {item.maskedObservations > 0
+              ? ` · ${item.maskedObservations} masked observation(s)`
+              : ''}
+            )
+          </span>
+        </div>
+      );
+
+    case 'skill_loaded':
+      return (
+        <div className="flex items-center gap-2 text-xs text-indigo-600 dark:text-indigo-300 px-1">
+          <BookOpen className="w-3.5 h-3.5 shrink-0" />
+          <span>
+            Loaded skill <code className="font-mono font-semibold">{item.name}</code>{' '}
+            <span className="text-slate-400">({item.source})</span>
+          </span>
         </div>
       );
 

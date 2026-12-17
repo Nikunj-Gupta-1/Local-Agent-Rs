@@ -296,6 +296,7 @@ impl LlmProvider for OllamaProvider {
             let mut full_content = String::new();
             let mut full_thinking = String::new();
             let mut tool_calls: Vec<ToolCall> = Vec::new();
+            let mut finish_reason: Option<String> = None;
             let mut first_token_at: Option<Instant> = None;
             let mut emitted_chars = 0usize;
 
@@ -305,20 +306,26 @@ impl LlmProvider for OllamaProvider {
                     item = tokio::time::timeout(self.read_timeout, byte_stream.next()) => item,
                 };
 
-                let bytes = match next_item {
-                    Ok(Some(Ok(b))) => b,
+                let (lines, is_eof_tail): (Vec<String>, bool) = match next_item {
+                    Ok(Some(Ok(b))) => (line_buf.push_bytes(&b), false),
                     Ok(Some(Err(err))) => {
                         yield ProviderChunk::Error { error: format!("Ollama stream error: {err}") };
                         return;
                     }
-                    Ok(None) => break 'outer,
+                    Ok(None) => {
+                        let tail = line_buf.finish().into_iter().collect::<Vec<_>>();
+                        if tail.is_empty() {
+                            break 'outer;
+                        }
+                        (tail, true)
+                    }
                     Err(_) => {
                         yield ProviderChunk::Error { error: "Ollama timed out mid-stream.".into() };
                         return;
                     }
                 };
 
-                for line in line_buf.push_bytes(&bytes) {
+                for line in lines {
                     let trimmed = line.trim();
                     if trimmed.is_empty() {
                         continue;
@@ -326,6 +333,15 @@ impl LlmProvider for OllamaProvider {
                     let Ok(chunk) = serde_json::from_str::<Value>(trimmed) else {
                         continue;
                     };
+
+                    if let Some(err_str) = chunk.get("error").and_then(Value::as_str)
+                        && !err_str.is_empty()
+                    {
+                        yield ProviderChunk::Error {
+                            error: format!("Ollama stream error: {err_str}"),
+                        };
+                        return;
+                    }
 
                     if let Some(msg) = chunk.get("message") {
                         let thinking_delta = msg.get("thinking").and_then(Value::as_str).unwrap_or("");
@@ -384,9 +400,18 @@ impl LlmProvider for OllamaProvider {
                         }
                     }
 
+                    if let Some(dr) = chunk.get("done_reason").and_then(Value::as_str)
+                        && !dr.is_empty()
+                    {
+                        finish_reason = Some(dr.to_ascii_lowercase());
+                    }
+
                     if chunk.get("done").and_then(Value::as_bool).unwrap_or(false) {
                         break 'outer;
                     }
+                }
+                if is_eof_tail {
+                    break 'outer;
                 }
             }
 
@@ -432,7 +457,7 @@ impl LlmProvider for OllamaProvider {
                 content: full_content,
                 thinking: full_thinking,
                 tool_calls,
-                finish_reason: Some("stop".to_string()),
+                finish_reason: finish_reason.or_else(|| Some("stop".to_string())),
                 ttft_ms,
                 tok_per_sec,
                 output_tokens_est,

@@ -1,6 +1,5 @@
 use crate::types::MemoryItem;
 use crate::DEFAULT_KNOWLEDGE_BASE_JSON;
-use chrono::Local;
 use rusqlite::{params, Connection};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -140,10 +139,13 @@ impl MemoryStore {
         auto_seed: bool,
         enable_ollama_embeddings: bool,
     ) -> Result<Self, MemoryError> {
-        if let Some(parent) = db_path.parent() {
+        if let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(db_path)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
 
@@ -320,7 +322,7 @@ impl MemoryStore {
         }
 
         let id = Uuid::new_v4().to_string();
-        let ts = Local::now().to_rfc3339();
+        let ts = chrono::Utc::now().to_rfc3339();
         let blob = pack_f32_blob(embedding);
         let dim = embedding.len() as i64;
         let meta_str = serde_json::to_string(metadata).unwrap_or_else(|_| "{}".to_string());
@@ -358,7 +360,7 @@ impl MemoryStore {
         }
 
         let id = Uuid::new_v4().to_string();
-        let ts = Local::now().to_rfc3339();
+        let ts = chrono::Utc::now().to_rfc3339();
         let blob = pack_f32_blob(&emb);
         let dim = emb.len() as i64;
         let meta_str = serde_json::to_string(&meta).unwrap_or_else(|_| "{}".to_string());
@@ -395,6 +397,7 @@ impl MemoryStore {
         let fts_terms: Vec<String> = q_tokens
             .iter()
             .filter(|t| unique_terms.insert((*t).clone()))
+            .take(32)
             .map(|t| format!("\"{}\"", t.replace('"', "")))
             .collect();
 
@@ -475,6 +478,7 @@ impl MemoryStore {
             }
         }
 
+        let mut q_trigram_lazy: Option<Vec<f32>> = None;
         let mut scored: Vec<MemoryItem> = Vec::new();
         for row in rows_out {
             let raw_b = fts_scores.get(&row.rowid).copied().unwrap_or(0.0);
@@ -490,6 +494,9 @@ impl MemoryStore {
             let stored_emb = unpack_f32_blob(&row.embedding_blob);
             let vec_score = if !q_emb.is_empty() && stored_emb.len() == q_emb.len() {
                 cosine_similarity(&q_emb, &stored_emb).max(0.0)
+            } else if stored_emb.len() == FALLBACK_DIM {
+                let q_tri = q_trigram_lazy.get_or_insert_with(|| trigram_embedding(trimmed));
+                cosine_similarity(q_tri, &stored_emb).max(0.0)
             } else if q_emb.len() == FALLBACK_DIM {
                 let fb = trigram_embedding(&row.content);
                 cosine_similarity(&q_emb, &fb).max(0.0)
@@ -512,7 +519,7 @@ impl MemoryStore {
             }
 
             if final_score >= min_score {
-                let cite_id = format!("MEM-{}", &row.id[..row.id.len().min(8)]);
+                let cite_id = format!("MEM-{}", row.id.chars().take(8).collect::<String>());
                 let metadata: BTreeMap<String, Value> =
                     serde_json::from_str(&row.metadata_json).unwrap_or_default();
                 scored.push(MemoryItem {
@@ -550,7 +557,7 @@ impl MemoryStore {
 
         let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<MemoryItem> {
             let id: String = r.get(0)?;
-            let cite_id = format!("MEM-{}", &id[..id.len().min(8)]);
+            let cite_id = format!("MEM-{}", id.chars().take(8).collect::<String>());
             let meta_str: String = r.get(6)?;
             Ok(MemoryItem {
                 id,

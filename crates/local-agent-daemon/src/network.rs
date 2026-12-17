@@ -1,5 +1,6 @@
 use serde::Serialize;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct NetworkInfo {
@@ -66,6 +67,15 @@ fn detect_os_hostname() -> Option<String> {
 
 #[cfg(not(target_os = "macos"))]
 fn detect_os_hostname() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(text) = std::fs::read_to_string("/etc/hostname") {
+            let trimmed = text.trim().to_string();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
     None
 }
 
@@ -77,23 +87,51 @@ fn run_tailscale_cmd(args: &[&str]) -> Option<String> {
         "/opt/homebrew/bin/tailscale",
         "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
     ];
-    #[cfg(not(target_os = "macos"))]
-    let candidates = ["tailscale"];
+    #[cfg(windows)]
+    let candidates = [
+        "tailscale",
+        r"C:\Program Files\Tailscale\tailscale.exe",
+        r"C:\Program Files (x86)\Tailscale\tailscale.exe",
+    ];
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    let candidates = ["tailscale", "/usr/bin/tailscale", "/usr/local/bin/tailscale"];
 
     for bin in candidates {
         let mut cmd = Command::new(bin);
-        cmd.args(args);
+        cmd.args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        if let Ok(output) = cmd.output()
-            && output.status.success()
-            && let Ok(text) = String::from_utf8(output.stdout)
-        {
-            return Some(text);
+        let Ok(mut child) = cmd.spawn() else {
+            continue;
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if status.success()
+                        && let Ok(out) = child.wait_with_output()
+                        && let Ok(text) = String::from_utf8(out.stdout)
+                    {
+                        return Some(text);
+                    }
+                    break;
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => break,
+            }
         }
     }
     None

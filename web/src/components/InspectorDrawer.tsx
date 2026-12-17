@@ -8,6 +8,9 @@ import {
   StickyNote,
   ClipboardCheck,
   Target,
+  Pin,
+  ScrollText,
+  BookMarked,
   X,
 } from 'lucide-react';
 import type { ScratchpadSnapshot, SubtaskStatus } from '../types';
@@ -38,6 +41,9 @@ export function InspectorDrawer({
 }: InspectorDrawerProps) {
   const isEmpty =
     !scratchpad.goal &&
+    !scratchpad.rolling_summary &&
+    !scratchpad.continuity_ledger &&
+    (scratchpad.pinned_facts?.length ?? 0) === 0 &&
     scratchpad.plan.length === 0 &&
     scratchpad.files.length === 0 &&
     scratchpad.discoveries.length === 0 &&
@@ -81,6 +87,49 @@ export function InspectorDrawer({
             </h3>
             <div className="rounded-xl bg-white dark:bg-slate-950/80 border border-slate-200 dark:border-slate-800 p-2.5 text-slate-700 dark:text-slate-200 leading-relaxed">
               {scratchpad.goal}
+            </div>
+          </section>
+        )}
+
+        {scratchpad.pinned_facts && scratchpad.pinned_facts.length > 0 && (
+          <section className="space-y-1.5">
+            <h3 className="flex items-center gap-1.5 font-semibold text-slate-600 dark:text-slate-300">
+              <Pin className="w-3.5 h-3.5 text-rose-400" />
+              Pinned Facts ({scratchpad.pinned_facts.length})
+            </h3>
+            <ul className="space-y-1">
+              {scratchpad.pinned_facts.map((fact, idx) => (
+                <li
+                  key={idx}
+                  className="rounded-lg bg-rose-500/5 dark:bg-rose-950/25 border border-rose-500/20 p-2 text-slate-700 dark:text-slate-200 leading-relaxed"
+                >
+                  {fact}
+                </li>
+              ))}
+            </ul>
+          </section>
+        )}
+
+        {scratchpad.rolling_summary && (
+          <section className="space-y-1.5">
+            <h3 className="flex items-center gap-1.5 font-semibold text-slate-600 dark:text-slate-300">
+              <ScrollText className="w-3.5 h-3.5 text-teal-400" />
+              Rolling Summary
+            </h3>
+            <div className="rounded-xl bg-white dark:bg-slate-950/80 border border-slate-200 dark:border-slate-800 p-2.5 text-slate-700 dark:text-slate-200 leading-relaxed whitespace-pre-wrap">
+              {scratchpad.rolling_summary}
+            </div>
+          </section>
+        )}
+
+        {scratchpad.continuity_ledger && (
+          <section className="space-y-1.5">
+            <h3 className="flex items-center gap-1.5 font-semibold text-slate-600 dark:text-slate-300">
+              <BookMarked className="w-3.5 h-3.5 text-amber-400" />
+              Continuity Ledger
+            </h3>
+            <div className="rounded-xl bg-white dark:bg-slate-950/80 border border-slate-200 dark:border-slate-800 p-2.5 text-slate-700 dark:text-slate-200 leading-relaxed whitespace-pre-wrap">
+              {scratchpad.continuity_ledger}
             </div>
           </section>
         )}

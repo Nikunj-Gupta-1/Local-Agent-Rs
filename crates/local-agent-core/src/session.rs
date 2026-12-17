@@ -1,11 +1,12 @@
 use crate::context::ContextProfile;
-use crate::types::{ChatMessage, ContextMode, Role};
-use chrono::Local;
+use crate::types::{ChatMessage, ContextMode, Role, ScratchpadSnapshot, SessionOverrides};
+use chrono::Utc;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -52,6 +53,68 @@ impl SessionHistory {
         }
     }
 
+    fn group_atomic_turns(&self) -> Vec<Vec<&ChatMessage>> {
+        let mut turns: Vec<Vec<&ChatMessage>> = Vec::new();
+        for msg in &self.messages {
+            if msg.role == Role::User {
+                turns.push(vec![msg]);
+            } else if let Some(last) = turns.last_mut() {
+                last.push(msg);
+            }
+        }
+        turns
+    }
+
+    fn select_recent_turns(&self, max_turns: Option<usize>, max_chars: usize) -> Vec<ChatMessage> {
+        let turns = self.group_atomic_turns();
+        if turns.is_empty() || max_turns == Some(0) {
+            return Vec::new();
+        }
+        let mut selected_turns: Vec<Vec<ChatMessage>> = Vec::new();
+        let mut used = 0usize;
+
+        for turn in turns.into_iter().rev() {
+            if let Some(limit) = max_turns
+                && selected_turns.len() >= limit
+            {
+                break;
+            }
+            let turn_len: usize = turn.iter().map(|m| m.content.len()).sum();
+            if used + turn_len > max_chars && !selected_turns.is_empty() {
+                break;
+            }
+            // Guarantee the newest turn fits cleanly as a valid (User, Assistant) pair
+            // without letting a long Assistant reply evict its own User prompt.
+            let mut turn_msgs = Vec::with_capacity(turn.len());
+            let remaining = max_chars.saturating_sub(used).max(400);
+            let per_msg_cap = if turn.len() > 1 && turn_len > remaining {
+                (remaining / turn.len()).max(200)
+            } else {
+                remaining
+            };
+            for m in turn {
+                let mut content = m.content.clone();
+                if content.chars().count() > per_msg_cap {
+                    let keep = per_msg_cap.saturating_sub(36).max(160);
+                    let cut: String = content.chars().take(keep).collect();
+                    content = format!("{cut}\n... [earlier reply truncated]");
+                }
+                used += content.len();
+                turn_msgs.push(ChatMessage {
+                    role: m.role,
+                    content,
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    name: None,
+                });
+            }
+            selected_turns.push(turn_msgs);
+        }
+
+        selected_turns.reverse();
+        selected_turns.into_iter().flatten().collect()
+    }
+
     pub fn recent_messages(&self, profile: &ContextProfile) -> Vec<ChatMessage> {
         if self.messages.is_empty() {
             return Vec::new();
@@ -61,34 +124,13 @@ impl SessionHistory {
             ContextMode::Normal => 8_000,
             ContextMode::High => 16_000,
         };
+        self.select_recent_turns(None, max_chars)
+    }
 
-        let mut selected = Vec::new();
-        let mut used = 0usize;
-        for msg in self.messages.iter().rev() {
-            let mut content = msg.content.clone();
-            if used + content.len() > max_chars && !selected.is_empty() {
-                break;
-            }
-            if content.chars().count() > max_chars {
-                let keep = max_chars.saturating_sub(40).max(400);
-                let cut: String = content.chars().take(keep).collect();
-                content = format!("{cut}\n... [earlier reply truncated]");
-            }
-            used += content.len();
-            selected.push(ChatMessage {
-                role: msg.role,
-                content,
-                tool_calls: Vec::new(),
-                tool_call_id: None,
-                name: None,
-            });
-        }
-
-        selected.reverse();
-        while selected.first().is_some_and(|m| m.role != Role::User) {
-            selected.remove(0);
-        }
-        selected
+    /// Sliding window keeping at most `max_turns` most recent user/assistant exchanges
+    /// verbatim (used alongside `rolling_summary` for hybrid compaction).
+    pub fn recent_turns_window(&self, max_turns: usize, max_chars: usize) -> Vec<ChatMessage> {
+        self.select_recent_turns(Some(max_turns), max_chars)
     }
 
     pub fn format_summary(&self, profile: &ContextProfile) -> String {
@@ -137,6 +179,10 @@ pub struct SessionRecord {
     pub summary: SessionSummary,
     pub history: Vec<ChatMessage>,
     pub timeline_events: Vec<Value>,
+    #[serde(default)]
+    pub scratchpad: ScratchpadSnapshot,
+    #[serde(default)]
+    pub overrides: SessionOverrides,
 }
 
 /// Persistent SQLite multi-session store powering the SwiftUI sidebar switcher (F3).
@@ -147,10 +193,13 @@ pub struct SessionStore {
 
 impl SessionStore {
     pub fn open(db_path: &Path) -> Result<Self, SessionStoreError> {
-        if let Some(parent) = db_path.parent() {
+        if let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(db_path)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.execute_batch(
@@ -162,11 +211,22 @@ impl SessionStore {
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 history_json TEXT NOT NULL DEFAULT '[]',
-                timeline_json TEXT NOT NULL DEFAULT '[]'
+                timeline_json TEXT NOT NULL DEFAULT '[]',
+                scratchpad_json TEXT NOT NULL DEFAULT '{}',
+                overrides_json TEXT NOT NULL DEFAULT '{}'
             );
             CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);
             ",
         )?;
+        // Safe in-place migration for existing v1.0 sessions.db files
+        let _ = conn.execute(
+            "ALTER TABLE sessions ADD COLUMN scratchpad_json TEXT NOT NULL DEFAULT '{}'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE sessions ADD COLUMN overrides_json TEXT NOT NULL DEFAULT '{}'",
+            [],
+        );
         Ok(Self {
             db_path: db_path.to_path_buf(),
             conn: Mutex::new(conn),
@@ -183,7 +243,7 @@ impl SessionStore {
         workspace_root: &str,
     ) -> Result<SessionSummary, SessionStoreError> {
         let id = format!("sess_{}", &Uuid::new_v4().simple().to_string()[..12]);
-        let now = Local::now().to_rfc3339();
+        let now = Utc::now().to_rfc3339();
         let final_title = title
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -192,8 +252,8 @@ impl SessionStore {
 
         let conn = self.conn.lock().expect("session db mutex");
         conn.execute(
-            "INSERT INTO sessions (id, title, workspace_root, created_at, updated_at, history_json, timeline_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, '[]', '[]')",
+            "INSERT INTO sessions (id, title, workspace_root, created_at, updated_at, history_json, timeline_json, scratchpad_json, overrides_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, '[]', '[]', '{}', '{}')",
             params![id, final_title, workspace_root, now, now],
         )?;
         Ok(SessionSummary {
@@ -236,14 +296,18 @@ impl SessionStore {
     pub fn get_session(&self, session_id: &str) -> Result<Option<SessionRecord>, SessionStoreError> {
         let conn = self.conn.lock().expect("session db mutex");
         let mut stmt = conn.prepare(
-            "SELECT id, title, workspace_root, created_at, updated_at, history_json, timeline_json
+            "SELECT id, title, workspace_root, created_at, updated_at, history_json, timeline_json, scratchpad_json, overrides_json
              FROM sessions WHERE id = ?1",
         )?;
         let mut rows = stmt.query_map(params![session_id], |r| {
             let hist_str: String = r.get(5)?;
             let tl_str: String = r.get(6)?;
+            let sp_str: String = r.get(7).unwrap_or_else(|_| "{}".to_string());
+            let ov_str: String = r.get(8).unwrap_or_else(|_| "{}".to_string());
             let history: Vec<ChatMessage> = serde_json::from_str(&hist_str).unwrap_or_default();
             let timeline_events: Vec<Value> = serde_json::from_str(&tl_str).unwrap_or_default();
+            let scratchpad: ScratchpadSnapshot = serde_json::from_str(&sp_str).unwrap_or_default();
+            let overrides: SessionOverrides = serde_json::from_str(&ov_str).unwrap_or_default();
             let message_count = history.len();
             Ok(SessionRecord {
                 summary: SessionSummary {
@@ -256,6 +320,8 @@ impl SessionStore {
                 },
                 history,
                 timeline_events,
+                scratchpad,
+                overrides,
             })
         })?;
         Ok(rows.next().transpose()?)
@@ -266,13 +332,36 @@ impl SessionStore {
         if title.is_empty() {
             return Ok(false);
         }
-        let now = Local::now().to_rfc3339();
+        let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().expect("session db mutex");
         let updated = conn.execute(
             "UPDATE sessions SET title = ?1, updated_at = ?2 WHERE id = ?3",
             params![title, now, session_id],
         )?;
         Ok(updated > 0)
+    }
+
+    pub fn save_session_overrides(
+        &self,
+        session_id: &str,
+        workspace_root: &str,
+        overrides: &SessionOverrides,
+    ) -> Result<(), SessionStoreError> {
+        let now = Utc::now().to_rfc3339();
+        let ov_json = serde_json::to_string(overrides).unwrap_or_else(|_| "{}".to_string());
+        let conn = self.conn.lock().expect("session db mutex");
+        let updated = conn.execute(
+            "UPDATE sessions SET workspace_root = ?1, overrides_json = ?2, updated_at = ?3 WHERE id = ?4",
+            params![workspace_root, ov_json, now, session_id],
+        )?;
+        if updated == 0 {
+            conn.execute(
+                "INSERT INTO sessions (id, title, workspace_root, created_at, updated_at, history_json, timeline_json, scratchpad_json, overrides_json)
+                 VALUES (?1, 'New Session', ?2, ?3, ?4, '[]', '[]', '{}', ?5)",
+                params![session_id, workspace_root, now, now, ov_json],
+            )?;
+        }
+        Ok(())
     }
 
     pub fn delete_session(&self, session_id: &str) -> Result<bool, SessionStoreError> {
@@ -290,18 +379,56 @@ impl SessionStore {
         history: &[ChatMessage],
         timeline_events: &[Value],
     ) -> Result<(), SessionStoreError> {
-        let now = Local::now().to_rfc3339();
+        self.save_session_full(
+            session_id,
+            workspace_root,
+            auto_title_hint,
+            history,
+            timeline_events,
+            None,
+            None,
+        )
+    }
+
+    /// Upsert full session state including per-session working memory (`scratchpad`) and `overrides`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_session_full(
+        &self,
+        session_id: &str,
+        workspace_root: &str,
+        auto_title_hint: Option<&str>,
+        history: &[ChatMessage],
+        timeline_events: &[Value],
+        scratchpad: Option<&ScratchpadSnapshot>,
+        overrides: Option<&SessionOverrides>,
+    ) -> Result<(), SessionStoreError> {
+        let now = Utc::now().to_rfc3339();
         let hist_json = serde_json::to_string(history).unwrap_or_else(|_| "[]".to_string());
         let tl_json = serde_json::to_string(timeline_events).unwrap_or_else(|_| "[]".to_string());
 
         let conn = self.conn.lock().expect("session db mutex");
-        let existing_title: Option<String> = conn
+        let existing: Option<(String, String, String)> = conn
             .query_row(
-                "SELECT title FROM sessions WHERE id = ?1",
+                "SELECT title, scratchpad_json, overrides_json FROM sessions WHERE id = ?1",
                 params![session_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .ok();
+
+        let sp_json = match scratchpad {
+            Some(s) => serde_json::to_string(s).unwrap_or_else(|_| "{}".to_string()),
+            None => existing
+                .as_ref()
+                .map(|e| e.1.clone())
+                .unwrap_or_else(|| "{}".to_string()),
+        };
+        let ov_json = match overrides {
+            Some(o) => serde_json::to_string(o).unwrap_or_else(|_| "{}".to_string()),
+            None => existing
+                .as_ref()
+                .map(|e| e.2.clone())
+                .unwrap_or_else(|| "{}".to_string()),
+        };
 
         let derived_title = auto_title_hint
             .map(str::trim)
@@ -315,8 +442,8 @@ impl SessionStore {
                 }
             });
 
-        match existing_title {
-            Some(cur) => {
+        match existing {
+            Some((cur, _, _)) => {
                 let next_title = if cur == "New Session"
                     && let Some(t) = derived_title
                 {
@@ -325,16 +452,16 @@ impl SessionStore {
                     cur
                 };
                 conn.execute(
-                    "UPDATE sessions SET title = ?1, workspace_root = ?2, updated_at = ?3, history_json = ?4, timeline_json = ?5 WHERE id = ?6",
-                    params![next_title, workspace_root, now, hist_json, tl_json, session_id],
+                    "UPDATE sessions SET title = ?1, workspace_root = ?2, updated_at = ?3, history_json = ?4, timeline_json = ?5, scratchpad_json = ?6, overrides_json = ?7 WHERE id = ?8",
+                    params![next_title, workspace_root, now, hist_json, tl_json, sp_json, ov_json, session_id],
                 )?;
             }
             None => {
                 let title = derived_title.unwrap_or_else(|| "New Session".to_string());
                 conn.execute(
-                    "INSERT INTO sessions (id, title, workspace_root, created_at, updated_at, history_json, timeline_json)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    params![session_id, title, workspace_root, now, now, hist_json, tl_json],
+                    "INSERT INTO sessions (id, title, workspace_root, created_at, updated_at, history_json, timeline_json, scratchpad_json, overrides_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![session_id, title, workspace_root, now, now, hist_json, tl_json, sp_json, ov_json],
                 )?;
             }
         }

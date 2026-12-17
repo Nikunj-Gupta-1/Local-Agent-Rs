@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import hljs from 'highlight.js/lib/common';
 import powershell from 'highlight.js/lib/languages/powershell';
@@ -24,19 +24,22 @@ import {
   Database,
   PlugZap,
   Sliders,
+  Globe,
 } from 'lucide-react';
 import { api } from '../api';
 import {
   PROVIDER_META,
   type AppConfig,
+  type AssistantMode,
   type BrowseResponse,
-  type ClassifierMode,
   type ConnectionTestResult,
   type DaemonStateResponse,
   type FilePreviewResponse,
+  type LocalLockPolicy,
   type MemoryItem,
   type ProviderKind,
   type ServerInfo,
+  type WebSearchBackend,
 } from '../types';
 
 function copyText(text: string): Promise<void> {
@@ -137,8 +140,8 @@ export function SettingsModal({
   onClose: () => void;
   onSaved: (next: DaemonStateResponse) => void;
 }) {
-  const [selectedTab, setSelectedTab] = useState<ProviderKind | 'agent'>(
-    state.config.active_provider
+  const [selectedTab, setSelectedTab] = useState<ProviderKind | 'web' | 'agent'>(
+    state.effective_provider ?? state.config.active_provider
   );
   const [draft, setDraft] = useState<AppConfig>(() => structuredClone(state.config));
   const [discovered, setDiscovered] = useState<Partial<Record<ProviderKind, string[]>>>({});
@@ -146,9 +149,32 @@ export function SettingsModal({
     {}
   );
   const [testing, setTesting] = useState(false);
+  const [webTesting, setWebTesting] = useState(false);
+  const [webTestResult, setWebTestResult] = useState<{
+    ok: boolean;
+    message: string;
+    snippets: string[];
+  } | null>(null);
   const [saving, setSaving] = useState(false);
   const [showKey, setShowKey] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Raw string buffers for numeric inputs (prevents jumping/clamping mid-typing)
+  const [numInputs, setNumInputs] = useState(() => ({
+    command_timeout_secs: String(state.config.workspace.command_timeout_secs),
+    max_subtasks: String(state.config.agents.max_subtasks),
+    max_turns_direct: String(state.config.agents.max_turns_direct),
+    max_turns_subtask: String(state.config.agents.max_turns_subtask),
+    light_critic_max_retries: String(state.config.agents.light_critic_max_retries ?? 0),
+    max_output_tokens_override:
+      state.config.agents.max_output_tokens_override != null
+        ? String(state.config.agents.max_output_tokens_override)
+        : '',
+    local_lock_grace_secs: String(state.config.server.local_lock_grace_secs ?? 120),
+    web_max_results: String(state.config.web?.max_results ?? 5),
+    web_fetch_timeout_secs: String(state.config.web?.fetch_timeout_secs ?? 15),
+    web_max_fetch_chars: String(state.config.web?.max_fetch_chars ?? 12000),
+  }));
 
   function updateProvider(
     kind: ProviderKind,
@@ -191,39 +217,178 @@ export function SettingsModal({
     }
   }
 
+  async function handleTestWeb() {
+    setWebTesting(true);
+    setWebTestResult(null);
+    setError(null);
+    try {
+      const res = await api.testWebSearch({
+        backend: draft.web.backend,
+        searxng_url: draft.web.searxng_url,
+        gemini_grounding_model: draft.web.gemini_grounding_model,
+        gemini_api_key: draft.providers.gemini.api_key || undefined,
+        query: 'Rust programming language',
+      });
+      if (res.error) {
+        setWebTestResult({ ok: false, message: res.error, snippets: [] });
+      } else {
+        const count = res.results?.length ?? 0;
+        const ms = res.latency_ms != null ? ` (${res.latency_ms}ms)` : '';
+        const snippets = (res.results ?? [])
+          .slice(0, 3)
+          .map((r) => `${r.title} — ${r.url}`);
+        setWebTestResult({
+          ok: true,
+          message: `Connected via ${res.backend ?? draft.web.backend}: ${count} result(s)${ms}`,
+          snippets,
+        });
+      }
+    } catch (err) {
+      setWebTestResult({
+        ok: false,
+        message: err instanceof Error ? err.message : 'Web search test failed',
+        snippets: [],
+      });
+    } finally {
+      setWebTesting(false);
+    }
+  }
+
   async function handleSave() {
     setSaving(true);
     setError(null);
     try {
+      const parseNum = (raw: string, label: string, min: number, max: number): number => {
+        const n = Number(raw.trim());
+        if (!Number.isInteger(n) || n < min || n > max) {
+          throw new Error(`${label} must be an integer between ${min} and ${max}.`);
+        }
+        return n;
+      };
+
+      const cmdTimeout = parseNum(numInputs.command_timeout_secs, 'Command timeout', 1, 600);
+      const maxSubtasks = parseNum(numInputs.max_subtasks, 'Max subtasks', 1, 30);
+      const maxTurnsDirect = parseNum(numInputs.max_turns_direct, 'Max turns (Light)', 1, 50);
+      const maxTurnsSubtask = parseNum(numInputs.max_turns_subtask, 'Max turns (Subtask)', 1, 50);
+      const lightCriticMax = parseNum(
+        numInputs.light_critic_max_retries,
+        'Light Critic max retries',
+        0,
+        50
+      );
+      const graceSecs = parseNum(numInputs.local_lock_grace_secs, 'Local lock grace (secs)', 0, 3600);
+      const webMaxResults = parseNum(numInputs.web_max_results, 'Web max results', 1, 12);
+      const webFetchTimeout = parseNum(numInputs.web_fetch_timeout_secs, 'Web fetch timeout', 5, 60);
+      const webMaxChars = parseNum(numInputs.web_max_fetch_chars, 'Web max fetch chars', 1000, 60000);
+
+      let maxOutOverride: number | null = null;
+      if (numInputs.max_output_tokens_override.trim() !== '') {
+        maxOutOverride = parseNum(
+          numInputs.max_output_tokens_override,
+          'Max output tokens override',
+          256,
+          65536
+        );
+      }
+
+      // Build minimal diff patch against initial state.config so concurrent edits are preserved
+      const orig = state.config;
+      const patch: Record<string, unknown> = {};
+      if (draft.active_provider !== orig.active_provider) {
+        patch.active_provider = draft.active_provider;
+      }
+      if (draft.assistant_mode !== orig.assistant_mode) {
+        patch.assistant_mode = draft.assistant_mode;
+      }
+      if (draft.context_mode !== orig.context_mode) {
+        patch.context_mode = draft.context_mode;
+      }
+      if (draft.safety_mode !== orig.safety_mode) {
+        patch.safety_mode = draft.safety_mode;
+      }
+      if (draft.agents.enable_thinking !== orig.agents.enable_thinking) {
+        patch.enable_thinking = draft.agents.enable_thinking;
+      }
+      if (draft.agents.send_thinking_control !== orig.agents.send_thinking_control) {
+        patch.send_thinking_control = draft.agents.send_thinking_control;
+      }
+      if (draft.agents.critic_enabled !== orig.agents.critic_enabled) {
+        patch.critic_enabled = draft.agents.critic_enabled;
+      }
+      if (lightCriticMax !== (orig.agents.light_critic_max_retries ?? 0)) {
+        patch.light_critic_max_retries = lightCriticMax;
+      }
+      if (maxSubtasks !== orig.agents.max_subtasks) {
+        patch.max_subtasks = maxSubtasks;
+      }
+      if (maxTurnsDirect !== orig.agents.max_turns_direct) {
+        patch.max_turns_direct = maxTurnsDirect;
+      }
+      if (maxTurnsSubtask !== orig.agents.max_turns_subtask) {
+        patch.max_turns_subtask = maxTurnsSubtask;
+      }
+      if (draft.agents.auto_summarize_turns !== orig.agents.auto_summarize_turns) {
+        patch.auto_summarize_turns = draft.agents.auto_summarize_turns;
+      }
+      if (maxOutOverride !== (orig.agents.max_output_tokens_override ?? null)) {
+        patch.max_output_tokens_override = maxOutOverride;
+      }
+      if (draft.agents.ollama_embeddings !== orig.agents.ollama_embeddings) {
+        patch.ollama_embeddings = draft.agents.ollama_embeddings;
+      }
+      if (cmdTimeout !== orig.workspace.command_timeout_secs) {
+        patch.command_timeout_secs = cmdTimeout;
+      }
+      if (draft.server.local_lock_policy !== orig.server.local_lock_policy) {
+        patch.local_lock_policy = draft.server.local_lock_policy;
+      }
+      if (graceSecs !== orig.server.local_lock_grace_secs) {
+        patch.local_lock_grace_secs = graceSecs;
+      }
+
+      // Web search patch
+      const webPatch: Record<string, unknown> = {};
+      if (draft.web.enabled !== orig.web.enabled) webPatch.enabled = draft.web.enabled;
+      if (draft.web.backend !== orig.web.backend) webPatch.backend = draft.web.backend;
+      if (draft.web.searxng_url !== orig.web.searxng_url) webPatch.searxng_url = draft.web.searxng_url;
+      if (draft.web.gemini_grounding_model !== orig.web.gemini_grounding_model) {
+        webPatch.gemini_grounding_model = draft.web.gemini_grounding_model;
+      }
+      if (webMaxResults !== orig.web.max_results) webPatch.max_results = webMaxResults;
+      if (webFetchTimeout !== orig.web.fetch_timeout_secs) webPatch.fetch_timeout_secs = webFetchTimeout;
+      if (webMaxChars !== orig.web.max_fetch_chars) webPatch.max_fetch_chars = webMaxChars;
+      if (Object.keys(webPatch).length > 0) {
+        patch.web = webPatch;
+      }
+
+      // Only send modified providers
       const provider_updates: Record<string, unknown> = {};
       for (const kind of ALL_PROVIDERS) {
         const p = draft.providers[kind];
-        provider_updates[kind] = {
-          url: p.url,
-          api_key: p.api_key,
-          model: p.model,
-          context_window: p.context_window,
-          site_url: p.site_url ?? '',
-          app_name: p.app_name ?? '',
-        };
+        const o = orig.providers[kind];
+        if (
+          p.url !== o.url ||
+          p.api_key !== o.api_key ||
+          p.model !== o.model ||
+          p.context_window !== o.context_window ||
+          (p.site_url ?? '') !== (o.site_url ?? '') ||
+          (p.app_name ?? '') !== (o.app_name ?? '')
+        ) {
+          provider_updates[kind] = {
+            url: p.url,
+            api_key: p.api_key,
+            model: p.model,
+            context_window: p.context_window,
+            site_url: p.site_url ?? '',
+            app_name: p.app_name ?? '',
+          };
+        }
       }
-      const next = await api.patchConfig({
-        active_provider: draft.active_provider,
-        context_mode: draft.context_mode,
-        safety_mode: draft.safety_mode,
-        enable_thinking: draft.agents.enable_thinking,
-        send_thinking_control: draft.agents.send_thinking_control,
-        critic_enabled: draft.agents.critic_enabled,
-        planner_enabled: draft.agents.planner_enabled,
-        classifier_mode: draft.agents.classifier_mode,
-        max_subtasks: draft.agents.max_subtasks,
-        max_turns_direct: draft.agents.max_turns_direct,
-        max_turns_subtask: draft.agents.max_turns_subtask,
-        max_subtask_retries: draft.agents.max_subtask_retries,
-        ollama_embeddings: draft.agents.ollama_embeddings,
-        command_timeout_secs: draft.workspace.command_timeout_secs,
-        provider_updates,
-      });
+      if (Object.keys(provider_updates).length > 0) {
+        patch.provider_updates = provider_updates;
+      }
+
+      const next = await api.patchConfig(patch);
       onSaved(next);
       onClose();
     } catch (err) {
@@ -233,8 +398,8 @@ export function SettingsModal({
     }
   }
 
-  const isProviderTab = selectedTab !== 'agent';
-  const curKind = isProviderTab ? selectedTab : draft.active_provider;
+  const isProviderTab = selectedTab !== 'agent' && selectedTab !== 'web';
+  const curKind: ProviderKind = isProviderTab ? selectedTab : draft.active_provider;
   const curProvider = draft.providers[curKind];
   const curModels = useMemo(() => {
     const merged = new Set<string>();
@@ -246,14 +411,14 @@ export function SettingsModal({
 
   return (
     <ModalShell
-      title="Providers & Agent Settings"
+      title="Providers, Web & Agent Settings"
       subtitle={`Config: ${state.config_path}`}
       icon={<Sliders className="w-4 h-4" />}
       onClose={onClose}
       wide
     >
       <div className="space-y-4">
-        {/* Scrollable provider + agent tabs */}
+        {/* Scrollable provider + web + agent tabs */}
         <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
           {ALL_PROVIDERS.map((kind) => {
             const active = selectedTab === kind;
@@ -273,12 +438,24 @@ export function SettingsModal({
                 {isDefault && (
                   <span
                     className={`w-2 h-2 rounded-full ${active ? 'bg-emerald-300' : 'bg-emerald-500'}`}
-                    title="Active provider"
+                    title="Default provider"
                   />
                 )}
               </button>
             );
           })}
+          <button
+            type="button"
+            onClick={() => setSelectedTab('web')}
+            className={`min-h-9 px-3 rounded-xl text-xs font-medium whitespace-nowrap flex items-center gap-1.5 border transition cursor-pointer ${
+              selectedTab === 'web'
+                ? 'bg-indigo-600 text-white border-indigo-500'
+                : 'bg-slate-100 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:border-slate-400'
+            }`}
+          >
+            <Globe className="w-3.5 h-3.5" />
+            Web Search
+          </button>
           <button
             type="button"
             onClick={() => setSelectedTab('agent')}
@@ -288,7 +465,7 @@ export function SettingsModal({
                 : 'bg-slate-100 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:border-slate-400'
             }`}
           >
-            Agent &amp; Limits
+            Agent &amp; Locks
           </button>
         </div>
 
@@ -453,24 +630,253 @@ export function SettingsModal({
               )}
             </div>
           </div>
+        ) : selectedTab === 'web' ? (
+          <div className="space-y-4 text-xs">
+            <div className="flex items-center justify-between flex-wrap gap-2">
+              <div>
+                <h3 className="text-sm font-semibold">Two-Stage Internet Search</h3>
+                <p className="text-slate-500">
+                  Lightweight search snippets + local Rust HTML-to-Markdown `fetch_url`. Zero extra accounts.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={webTesting}
+                onClick={handleTestWeb}
+                className="min-h-9 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+              >
+                {webTesting ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Globe className="w-3.5 h-3.5 text-sky-400" />
+                )}
+                Test Web Search
+              </button>
+            </div>
+
+            {webTestResult && (
+              <div
+                className={`rounded-xl border px-3.5 py-2.5 space-y-1 ${
+                  webTestResult.ok
+                    ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300'
+                    : 'border-rose-500/35 bg-rose-500/10 text-rose-600 dark:text-rose-300'
+                }`}
+              >
+                <div className="font-medium">{webTestResult.message}</div>
+                {webTestResult.snippets.map((s, idx) => (
+                  <div key={idx} className="text-[11px] font-mono truncate opacity-90">
+                    • {s}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <label className="flex items-center gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-slate-800 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={draft.web.enabled}
+                onChange={(e) =>
+                  setDraft((p) => ({ ...p, web: { ...p.web, enabled: e.target.checked } }))
+                }
+                className="rounded"
+              />
+              <span>Enable Internet Search (`web_search` + `fetch_url`) by default</span>
+            </label>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+              <div className="sm:col-span-2">
+                <label className="block font-medium text-slate-500 mb-1">Search Backend</label>
+                <select
+                  value={draft.web.backend}
+                  onChange={(e) =>
+                    setDraft((p) => ({
+                      ...p,
+                      web: { ...p.web, backend: e.target.value as WebSearchBackend },
+                    }))
+                  }
+                  className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700"
+                >
+                  <option value="duck_duck_go">DuckDuckGo (100% Free, Zero Setup)</option>
+                  <option value="searxng">SearXNG / RustXNG (Self-Hosted Local Metasearch)</option>
+                  <option value="gemini_grounding">
+                    Gemini Google Search Grounding (Reuses your Gemini API Key)
+                  </option>
+                </select>
+              </div>
+
+              {draft.web.backend === 'searxng' && (
+                <div className="sm:col-span-2">
+                  <label className="block font-medium text-slate-500 mb-1">
+                    SearXNG / RustXNG Base URL
+                  </label>
+                  <input
+                    value={draft.web.searxng_url}
+                    onChange={(e) =>
+                      setDraft((p) => ({ ...p, web: { ...p.web, searxng_url: e.target.value } }))
+                    }
+                    placeholder="http://127.0.0.1:8888"
+                    className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono"
+                  />
+                </div>
+              )}
+
+              {draft.web.backend === 'gemini_grounding' && (
+                <div className="sm:col-span-2 space-y-1">
+                  <label className="block font-medium text-slate-500">
+                    Gemini Grounding Model (uses key from Google Gemini tab)
+                  </label>
+                  <input
+                    value={draft.web.gemini_grounding_model}
+                    onChange={(e) =>
+                      setDraft((p) => ({
+                        ...p,
+                        web: { ...p.web, gemini_grounding_model: e.target.value },
+                      }))
+                    }
+                    placeholder="gemini-2.5-flash"
+                    className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono"
+                  />
+                  <p className="text-[11px] text-slate-500">
+                    Powered by Google Search Grounding using your saved Gemini API key (or `GEMINI_API_KEY`).
+                  </p>
+                </div>
+              )}
+
+              <div>
+                <label className="block font-medium text-slate-500 mb-1">Max Search Results</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={12}
+                  value={numInputs.web_max_results}
+                  onChange={(e) =>
+                    setNumInputs((p) => ({ ...p, web_max_results: e.target.value }))
+                  }
+                  className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="block font-medium text-slate-500 mb-1">
+                  Fetch Timeout (seconds)
+                </label>
+                <input
+                  type="number"
+                  min={5}
+                  max={60}
+                  value={numInputs.web_fetch_timeout_secs}
+                  onChange={(e) =>
+                    setNumInputs((p) => ({ ...p, web_fetch_timeout_secs: e.target.value }))
+                  }
+                  className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono"
+                />
+              </div>
+
+              <div className="sm:col-span-2">
+                <label className="block font-medium text-slate-500 mb-1">
+                  Max Inline `fetch_url` Characters (larger pages spill to disk)
+                </label>
+                <input
+                  type="number"
+                  min={1000}
+                  max={60000}
+                  step={1000}
+                  value={numInputs.web_max_fetch_chars}
+                  onChange={(e) =>
+                    setNumInputs((p) => ({ ...p, web_max_fetch_chars: e.target.value }))
+                  }
+                  className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono"
+                />
+              </div>
+            </div>
+          </div>
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
             <div>
-              <label className="block font-medium text-slate-500 mb-1">Task Router Mode</label>
+              <label className="block font-medium text-slate-500 mb-1">
+                Default Assistant Mode
+              </label>
               <select
-                value={draft.agents.classifier_mode}
+                value={draft.assistant_mode}
+                onChange={(e) =>
+                  setDraft((p) => ({ ...p, assistant_mode: e.target.value as AssistantMode }))
+                }
+                className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700"
+              >
+                <option value="light">Light Assistant (Direct + optional Critic)</option>
+                <option value="deep">Deep Assistant (Full Plan + Auto Critic ∞)</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block font-medium text-slate-500 mb-1">
+                Local GPU Model Lock Policy
+              </label>
+              <select
+                value={draft.server.local_lock_policy}
                 onChange={(e) =>
                   setDraft((p) => ({
                     ...p,
-                    agents: { ...p.agents, classifier_mode: e.target.value as ClassifierMode },
+                    server: { ...p.server, local_lock_policy: e.target.value as LocalLockPolicy },
                   }))
                 }
                 className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700"
               >
-                <option value="auto">Auto (Direct for Q&amp;A, Plan for multi-step)</option>
-                <option value="always_plan">Always Plan (Planner + Critic DAG)</option>
-                <option value="direct_only">Direct Only (Single-loop fast mode)</option>
+                <option value="active_run_with_grace">
+                  Active Run + Grace Window (Recommended)
+                </option>
+                <option value="strict_tab_lock">Strict Tab Lock (Hold until tab closes)</option>
               </select>
+            </div>
+
+            <div>
+              <label className="block font-medium text-slate-500 mb-1">
+                Local Lock Grace Period (seconds)
+              </label>
+              <input
+                type="number"
+                min={0}
+                max={3600}
+                value={numInputs.local_lock_grace_secs}
+                onChange={(e) =>
+                  setNumInputs((p) => ({ ...p, local_lock_grace_secs: e.target.value }))
+                }
+                className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono"
+              />
+            </div>
+
+            <div>
+              <label className="block font-medium text-slate-500 mb-1">
+                Light-Mode Critic Max Retries (0 = unlimited)
+              </label>
+              <input
+                type="number"
+                min={0}
+                max={50}
+                value={numInputs.light_critic_max_retries}
+                onChange={(e) =>
+                  setNumInputs((p) => ({ ...p, light_critic_max_retries: e.target.value }))
+                }
+                className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono"
+              />
+            </div>
+
+            <div>
+              <label className="block font-medium text-slate-500 mb-1">
+                Max Output Tokens Override (blank = Auto 4k/8k/16k)
+              </label>
+              <input
+                type="number"
+                min={256}
+                max={65536}
+                step={1024}
+                value={numInputs.max_output_tokens_override}
+                onChange={(e) =>
+                  setNumInputs((p) => ({ ...p, max_output_tokens_override: e.target.value }))
+                }
+                placeholder="Auto (Low 4k / Normal 8k / High 16k)"
+                className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono"
+              />
             </div>
 
             <div>
@@ -479,55 +885,72 @@ export function SettingsModal({
               </label>
               <input
                 type="number"
-                min={5}
+                min={1}
                 max={600}
-                value={draft.workspace.command_timeout_secs}
+                value={numInputs.command_timeout_secs}
                 onChange={(e) =>
-                  setDraft((p) => ({
-                    ...p,
-                    workspace: {
-                      ...p.workspace,
-                      command_timeout_secs: Math.max(5, parseInt(e.target.value, 10) || 30),
-                    },
-                  }))
+                  setNumInputs((p) => ({ ...p, command_timeout_secs: e.target.value }))
                 }
                 className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono"
               />
             </div>
 
             <div>
-              <label className="block font-medium text-slate-500 mb-1">Max Subtasks</label>
+              <label className="block font-medium text-slate-500 mb-1">Max Subtasks (Deep)</label>
               <input
                 type="number"
                 min={1}
                 max={30}
-                value={draft.agents.max_subtasks}
-                onChange={(e) =>
-                  setDraft((p) => ({
-                    ...p,
-                    agents: { ...p.agents, max_subtasks: parseInt(e.target.value, 10) || 12 },
-                  }))
-                }
+                value={numInputs.max_subtasks}
+                onChange={(e) => setNumInputs((p) => ({ ...p, max_subtasks: e.target.value }))}
                 className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono"
               />
             </div>
 
             <div>
-              <label className="block font-medium text-slate-500 mb-1">Max Turns (Direct)</label>
+              <label className="block font-medium text-slate-500 mb-1">
+                Max Tool Rounds (Light / Subtask)
+              </label>
+              <div className="grid grid-cols-2 gap-2">
+                <input
+                  type="number"
+                  min={1}
+                  max={50}
+                  value={numInputs.max_turns_direct}
+                  onChange={(e) =>
+                    setNumInputs((p) => ({ ...p, max_turns_direct: e.target.value }))
+                  }
+                  title="Light mode max tool rounds"
+                  className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono"
+                />
+                <input
+                  type="number"
+                  min={1}
+                  max={50}
+                  value={numInputs.max_turns_subtask}
+                  onChange={(e) =>
+                    setNumInputs((p) => ({ ...p, max_turns_subtask: e.target.value }))
+                  }
+                  title="Deep subtask max tool rounds"
+                  className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono"
+                />
+              </div>
+            </div>
+
+            <label className="flex items-center gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-slate-800 cursor-pointer">
               <input
-                type="number"
-                min={1}
-                max={50}
-                value={draft.agents.max_turns_direct}
+                type="checkbox"
+                checked={draft.agents.auto_summarize_turns}
                 onChange={(e) =>
                   setDraft((p) => ({
                     ...p,
-                    agents: { ...p.agents, max_turns_direct: parseInt(e.target.value, 10) || 15 },
+                    agents: { ...p.agents, auto_summarize_turns: e.target.checked },
                   }))
                 }
-                className="w-full px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono"
+                className="rounded"
               />
-            </div>
+              <span>Auto-compact Rolling Summary &amp; Continuity Ledger after turns</span>
+            </label>
 
             <label className="flex items-center gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-slate-800 cursor-pointer">
               <input
@@ -544,7 +967,7 @@ export function SettingsModal({
               <span>Send `enable_thinking` kwargs when Thinking is toggled OFF</span>
             </label>
 
-            <label className="flex items-center gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-slate-800 cursor-pointer">
+            <label className="sm:col-span-2 flex items-center gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-slate-800 cursor-pointer">
               <input
                 type="checkbox"
                 checked={draft.agents.ollama_embeddings}
@@ -556,7 +979,7 @@ export function SettingsModal({
                 }
                 className="rounded"
               />
-              <span>Use local Ollama embeddings for memory search (auto-fallback if empty)</span>
+              <span>Use local Ollama embeddings for memory search (auto-fallback if offline)</span>
             </label>
           </div>
         )}
@@ -593,36 +1016,67 @@ export function SettingsModal({
 /* ============================================================================
  * 2. Searchable Long-Term Memory Browser Modal
  * ========================================================================== */
-export function MemoryModal({ onClose }: { onClose: () => void }) {
+export function MemoryModal({
+  sessionId,
+  onClose,
+}: {
+  sessionId?: string;
+  onClose: () => void;
+}) {
   const [scope, setScope] = useState<'project' | 'all'>('all');
   const [query, setQuery] = useState('');
   const [items, setItems] = useState<MemoryItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const reqSeqRef = useRef(0);
 
   async function load(q = query, sc = scope) {
+    const seq = ++reqSeqRef.current;
     setLoading(true);
+    setError(null);
     try {
-      const res = await api.listMemory({ q: q.trim() || undefined, scope: sc, limit: 100 });
-      setItems(res.items);
+      const res = await api.listMemory({
+        q: q.trim() || undefined,
+        scope: sc,
+        sessionId,
+        limit: 100,
+      });
+      if (reqSeqRef.current === seq) {
+        setItems(res.items);
+      }
+    } catch (e) {
+      if (reqSeqRef.current === seq) {
+        setError(e instanceof Error ? e.message : 'Failed to load memories');
+      }
     } finally {
-      setLoading(false);
+      if (reqSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   }
 
   useEffect(() => {
     load(query, scope);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scope]);
+  }, [scope, sessionId]);
 
   async function handleDelete(id: string) {
-    await api.deleteMemory(id);
-    setItems((prev) => prev.filter((m) => m.id !== id));
+    try {
+      await api.deleteMemory(id);
+      setItems((prev) => prev.filter((m) => m.id !== id));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Delete failed');
+    }
   }
 
   async function handleClear() {
     if (!window.confirm(`Clear all ${scope === 'all' ? 'stored' : 'project'} memories?`)) return;
-    await api.clearMemory(scope);
-    setItems([]);
+    try {
+      await api.clearMemory(scope, sessionId);
+      setItems([]);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Clear failed');
+    }
   }
 
   return (
@@ -672,6 +1126,12 @@ export function MemoryModal({ onClose }: { onClose: () => void }) {
             </button>
           </div>
         </div>
+
+        {error && (
+          <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-2.5 text-xs text-rose-400">
+            {error}
+          </div>
+        )}
 
         {loading ? (
           <div className="py-12 flex items-center justify-center text-slate-500 text-xs gap-2">
@@ -728,10 +1188,12 @@ export function MemoryModal({ onClose }: { onClose: () => void }) {
  * ========================================================================== */
 export function FilePreviewModal({
   filePath,
+  sessionId,
   onClose,
   onMention,
 }: {
   filePath: string;
+  sessionId?: string;
   onClose: () => void;
   onMention: (path: string) => void;
 }) {
@@ -741,8 +1203,10 @@ export function FilePreviewModal({
 
   useEffect(() => {
     let active = true;
+    setData(null);
+    setError(null);
     api
-      .previewFile(filePath)
+      .previewFile(filePath, 128_000, sessionId)
       .then((res) => {
         if (!active) return;
         if (!res.ok) setError(res.error || 'Could not preview file');
@@ -754,23 +1218,25 @@ export function FilePreviewModal({
     return () => {
       active = false;
     };
-  }, [filePath]);
+  }, [filePath, sessionId]);
 
-  const highlightedLines = useMemo(() => {
+  const highlighted = useMemo(() => {
     const content = data?.content ?? '';
-    if (!content) return [];
+    if (!content) return { html: null as string | null, lineCount: 0, plain: '' };
+    const lineCount = content.split('\n').length;
     const ext = (data?.suffix ?? '').replace(/^\./, '').toLowerCase();
     try {
-      const html =
-        ext && hljs.getLanguage(ext)
-          ? hljs.highlight(content, { language: ext }).value
-          : content
-              .replace(/&/g, '&amp;')
-              .replace(/</g, '&lt;')
-              .replace(/>/g, '&gt;');
-      return html.split('\n');
+      if (ext && hljs.getLanguage(ext)) {
+        return {
+          html: hljs.highlight(content, { language: ext }).value,
+          lineCount,
+          plain: content,
+        };
+      }
+      return { html: null, lineCount, plain: content };
     } catch {
-      return content.split('\n');
+      // Safe fallback: render plain text via React escaping (never unescaped innerHTML)
+      return { html: null, lineCount, plain: content };
     }
   }, [data]);
 
@@ -828,15 +1294,21 @@ export function FilePreviewModal({
             </div>
           </div>
 
-          <div className="rounded-xl border border-slate-800 bg-slate-950 text-slate-200 overflow-x-auto max-h-[60dvh] overflow-y-auto p-3 text-xs font-mono leading-relaxed">
-            {highlightedLines.map((lineHtml, idx) => (
-              <div key={idx} className="flex whitespace-pre">
-                <span className="w-10 shrink-0 select-none text-slate-600 text-right pr-3">
-                  {idx + 1}
-                </span>
-                <span dangerouslySetInnerHTML={{ __html: lineHtml || ' ' }} />
-              </div>
-            ))}
+          <div className="rounded-xl border border-slate-800 bg-slate-950 text-slate-200 overflow-x-auto max-h-[60dvh] overflow-y-auto p-3 text-xs font-mono leading-relaxed flex">
+            <div className="pr-3 mr-3 border-r border-slate-800/80 select-none text-slate-600 text-right shrink-0">
+              {Array.from({ length: highlighted.lineCount }, (_, idx) => (
+                <div key={idx}>{idx + 1}</div>
+              ))}
+            </div>
+            {highlighted.html !== null ? (
+              <pre className="m-0 whitespace-pre">
+                <code dangerouslySetInnerHTML={{ __html: highlighted.html }} />
+              </pre>
+            ) : (
+              <pre className="m-0 whitespace-pre">
+                <code>{highlighted.plain}</code>
+              </pre>
+            )}
           </div>
         </div>
       )}
@@ -849,10 +1321,12 @@ export function FilePreviewModal({
  * ========================================================================== */
 export function FolderBrowserModal({
   currentRoot,
+  sessionId,
   onClose,
   onSelected,
 }: {
   currentRoot: string;
+  sessionId?: string;
   onClose: () => void;
   onSelected: (next: DaemonStateResponse) => void;
 }) {
@@ -866,7 +1340,7 @@ export function FolderBrowserModal({
     setLoading(true);
     setError(null);
     try {
-      const res = await api.browseDirectories(path);
+      const res = await api.browseDirectories(path, sessionId);
       setBrowse(res);
       setManualPath(res.path);
     } catch (err) {
@@ -885,7 +1359,7 @@ export function FolderBrowserModal({
     setSwitching(true);
     setError(null);
     try {
-      const next = await api.setWorkspaceRoot(path);
+      const next = await api.setWorkspaceRoot(path, sessionId);
       onSelected(next);
       onClose();
     } catch (err) {
@@ -1000,10 +1474,16 @@ export function ConnectModal({ onClose }: { onClose: () => void }) {
   const [showToken, setShowToken] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [rotating, setRotating] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   async function loadInfo() {
-    const res = await api.getServerInfo();
-    setInfo(res);
+    setError(null);
+    try {
+      const res = await api.getServerInfo();
+      setInfo(res);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to load server connection info');
+    }
   }
 
   useEffect(() => {
@@ -1032,9 +1512,12 @@ export function ConnectModal({ onClose }: { onClose: () => void }) {
       return;
     }
     setRotating(true);
+    setError(null);
     try {
       const next = await api.rotateToken();
       setInfo(next);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to rotate token');
     } finally {
       setRotating(false);
     }
@@ -1060,7 +1543,18 @@ export function ConnectModal({ onClose }: { onClose: () => void }) {
       icon={<Wifi className="w-4 h-4" />}
       onClose={onClose}
     >
-      {!info ? (
+      {error ? (
+        <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 p-4 text-xs text-rose-400 space-y-2">
+          <div>{error}</div>
+          <button
+            type="button"
+            onClick={loadInfo}
+            className="px-3 py-1.5 rounded-lg border border-rose-500/40 text-xs cursor-pointer"
+          >
+            Retry
+          </button>
+        </div>
+      ) : !info ? (
         <div className="py-12 flex items-center justify-center gap-2 text-xs text-slate-500">
           <Loader2 className="w-4 h-4 animate-spin" />
           Detecting Tailscale network info...

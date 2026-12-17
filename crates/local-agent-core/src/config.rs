@@ -1,10 +1,14 @@
 use crate::context::ContextProfile;
-use crate::types::{ClassifierMode, ContextMode, ProviderKind, SafetyMode};
+use crate::types::{
+    AssistantMode, ClassifierMode, ContextMode, LocalLockPolicy, ProviderKind, SafetyMode,
+    WebSearchBackend,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use url::Url;
+use uuid::Uuid;
 
 pub const DEFAULT_MAGNITUDE_URL: &str = "http://127.0.0.1:10100/inference/v1";
 pub const DEFAULT_OPENROUTER_URL: &str = "https://openrouter.ai/api/v1";
@@ -95,16 +99,27 @@ impl Default for TimeoutConfig {
 pub struct AgentLoopConfig {
     pub enable_thinking: bool,
     pub send_thinking_control: bool,
+    /// Deprecated v1.0 field retained solely for transparent TOML migration to `assistant_mode`.
     pub classifier_mode: ClassifierMode,
     pub planner_enabled: bool,
     pub planner_discovery_tools: Option<bool>,
     pub max_subtasks: usize,
     pub plan_approval: Option<bool>,
+    /// Optional Critic toggle for Light Assistant Mode (Deep Mode ALWAYS auto-enables Critic).
     pub critic_enabled: bool,
+    /// Optional retry cap for Light Mode when Critic is ON (`0` = unlimited until satisfied or Stop).
+    pub light_critic_max_retries: usize,
     pub max_subtask_retries: usize,
     pub critic_temperature: f32,
     pub max_turns_direct: usize,
     pub max_turns_subtask: usize,
+    /// Automatically compact working memory / rolling summary after Deep subtasks and tool/long Light turns.
+    pub auto_summarize_turns: bool,
+    /// Optional explicit max output token override (uses upgraded context profile default when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens_override: Option<usize>,
+    /// Minimum byte size for offloading stale tool outputs to disk via reversible observation masking.
+    pub observation_offload_bytes: usize,
     pub ollama_embeddings: bool,
     pub debug_level: u8,
 }
@@ -119,13 +134,63 @@ impl Default for AgentLoopConfig {
             planner_discovery_tools: None,
             max_subtasks: 12,
             plan_approval: None,
-            critic_enabled: true,
-            max_subtask_retries: 2,
+            critic_enabled: false,
+            light_critic_max_retries: 0,
+            max_subtask_retries: 0,
             critic_temperature: 0.1,
-            max_turns_direct: 15,
-            max_turns_subtask: 15,
+            max_turns_direct: 20,
+            max_turns_subtask: 20,
+            auto_summarize_turns: true,
+            max_output_tokens_override: None,
+            observation_offload_bytes: 2_000,
             ollama_embeddings: true,
             debug_level: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct WebConfig {
+    pub enabled: bool,
+    pub backend: WebSearchBackend,
+    pub searxng_url: String,
+    pub gemini_grounding_model: String,
+    pub max_results: usize,
+    pub fetch_timeout_secs: u64,
+    pub max_fetch_chars: usize,
+    pub allow_private_ips: bool,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            backend: WebSearchBackend::DuckDuckGo,
+            searxng_url: "http://127.0.0.1:8888".to_string(),
+            gemini_grounding_model: "gemini-2.5-flash".to_string(),
+            max_results: 6,
+            fetch_timeout_secs: 20,
+            max_fetch_chars: 12_000,
+            allow_private_ips: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SkillsConfig {
+    pub enabled: bool,
+    pub disabled_skills: Vec<String>,
+    pub max_catalog_entries: usize,
+}
+
+impl Default for SkillsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            disabled_skills: Vec::new(),
+            max_catalog_entries: 16,
         }
     }
 }
@@ -218,6 +283,10 @@ pub struct ServerConfig {
     pub access_token: String,
     /// Allow seamless login from `127.0.0.1` / `::1` loopback without re-entering the token.
     pub auto_auth_localhost: bool,
+    /// Local GPU lock policy across concurrent sessions/devices.
+    pub local_lock_policy: LocalLockPolicy,
+    /// Grace window (seconds) after a local run finishes before another session may acquire the local GPU lock.
+    pub local_lock_grace_secs: u64,
 }
 
 impl Default for ServerConfig {
@@ -227,6 +296,8 @@ impl Default for ServerConfig {
             port: 7860,
             access_token: String::new(),
             auto_auth_localhost: true,
+            local_lock_policy: LocalLockPolicy::ActiveRunWithGrace,
+            local_lock_grace_secs: 120,
         }
     }
 }
@@ -235,11 +306,14 @@ impl Default for ServerConfig {
 #[serde(default)]
 pub struct AppConfig {
     pub active_provider: ProviderKind,
+    pub assistant_mode: AssistantMode,
     pub context_mode: ContextMode,
     pub safety_mode: SafetyMode,
     pub workspace: WorkspaceConfig,
     pub timeouts: TimeoutConfig,
     pub agents: AgentLoopConfig,
+    pub web: WebConfig,
+    pub skills: SkillsConfig,
     pub providers: ProvidersConfig,
     pub server: ServerConfig,
 }
@@ -248,11 +322,14 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             active_provider: ProviderKind::Ollama,
+            assistant_mode: AssistantMode::Light,
             context_mode: ContextMode::Normal,
             safety_mode: SafetyMode::Safe,
             workspace: WorkspaceConfig::default(),
             timeouts: TimeoutConfig::default(),
             agents: AgentLoopConfig::default(),
+            web: WebConfig::default(),
+            skills: SkillsConfig::default(),
             providers: ProvidersConfig::default(),
             server: ServerConfig::default(),
         }
@@ -305,21 +382,29 @@ impl AppConfig {
             return Ok(Self::default());
         }
         let raw = std::fs::read_to_string(path)?;
+        let raw_table: toml::Value = toml::from_str(&raw)?;
+        let has_explicit_assistant_mode = raw_table.get("assistant_mode").is_some();
         let mut cfg: AppConfig = toml::from_str(&raw)?;
+        if !has_explicit_assistant_mode && cfg.agents.classifier_mode == ClassifierMode::AlwaysPlan {
+            cfg.assistant_mode = AssistantMode::Deep;
+        }
         cfg.normalize_all_urls();
         Ok(cfg)
     }
 
-    /// Write TOML atomically (temp file + rename) with `0600` permissions on Unix.
+    /// Write TOML atomically (unique UUID temp file + rename) with `0600` permissions on Unix.
     pub fn save_atomic(&self, path: &Path) -> Result<(), ConfigError> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent)?;
         }
         let serialized = toml::to_string_pretty(self)?;
         let tmp_name = format!(
-            ".{}.{}.tmp",
+            ".{}.{}.{}.tmp",
             path.file_name().and_then(|s| s.to_str()).unwrap_or("config.toml"),
-            std::process::id()
+            std::process::id(),
+            &Uuid::new_v4().simple().to_string()[..8],
         );
         let tmp_path = path.with_file_name(tmp_name);
         std::fs::write(&tmp_path, serialized.as_bytes())?;
@@ -330,7 +415,10 @@ impl AppConfig {
             let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
         }
 
-        std::fs::rename(&tmp_path, path)?;
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
         Ok(())
     }
 
@@ -463,6 +551,28 @@ impl AppConfig {
 
     pub fn resolved_log_dir(&self) -> PathBuf {
         expand_tilde(&self.workspace.log_dir)
+    }
+
+    pub fn resolved_skills_dir(&self) -> PathBuf {
+        self.resolved_data_dir().join("skills")
+    }
+
+    pub fn resolved_observations_dir(&self, session_id: &str) -> PathBuf {
+        let safe_id: String = session_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(48)
+            .collect();
+        let leaf = if safe_id.is_empty() {
+            "default".to_string()
+        } else {
+            safe_id
+        };
+        self.resolved_data_dir().join("observations").join(leaf)
+    }
+
+    pub fn resolved_scratchpads_dir(&self) -> PathBuf {
+        self.resolved_data_dir().join("scratchpads")
     }
 }
 

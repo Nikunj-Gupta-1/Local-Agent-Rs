@@ -46,7 +46,16 @@ impl ThinkTagStreamParser {
                     self.in_think = true;
                     continue;
                 }
-                let keep = Self::partial_suffix_len(&self.buf, OPEN_TAG);
+                // Strip orphan closing `</think>` emitted by prompt-prefilled reasoning templates.
+                if let Some(idx) = self.buf.find(CLOSE_TAG) {
+                    if idx > 0 {
+                        out.push((ThinkSegmentKind::Token, self.buf[..idx].to_string()));
+                    }
+                    self.buf.drain(..idx + CLOSE_TAG.len());
+                    continue;
+                }
+                let keep = Self::partial_suffix_len(&self.buf, OPEN_TAG)
+                    .max(Self::partial_suffix_len(&self.buf, CLOSE_TAG));
                 let emit_len = self.buf.len() - keep;
                 if emit_len > 0 {
                     out.push((ThinkSegmentKind::Token, self.buf[..emit_len].to_string()));

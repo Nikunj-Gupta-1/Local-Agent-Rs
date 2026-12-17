@@ -389,8 +389,9 @@ impl LlmProvider for OpenAiCompatProvider {
 
             let max_attempts = 1 + self.overload_max_retries;
             let mut retry_delay = self.overload_retry_delay_secs.max(0.0);
+            let mut attempt = 0usize;
 
-            for attempt in 0..max_attempts {
+            while attempt < max_attempts {
                 if cancel.is_cancelled() {
                     return;
                 }
@@ -464,8 +465,14 @@ impl LlmProvider for OpenAiCompatProvider {
                     let body = String::from_utf8_lossy(&body_bytes);
                     let detail = Self::extract_error_detail(&body);
 
-                    // Auto-retry once without chat_template_kwargs and cache rejection per endpoint
-                    if status.as_u16() == 400 && use_thinking_kwargs {
+                    // Auto-retry once without chat_template_kwargs (does NOT consume overload retry budget)
+                    let low_detail = detail.to_ascii_lowercase();
+                    let mentions_thinking = low_detail.contains("chat_template")
+                        || low_detail.contains("thinking")
+                        || low_detail.contains("unknown")
+                        || low_detail.contains("unexpected")
+                        || low_detail.contains("extra");
+                    if status.as_u16() == 400 && use_thinking_kwargs && (mentions_thinking || detail.is_empty()) {
                         use_thinking_kwargs = false;
                         self.thinking_control_rejected.store(true, Ordering::Relaxed);
                         continue;
@@ -505,6 +512,7 @@ impl LlmProvider for OpenAiCompatProvider {
                                 }
                                 retry_delay = (retry_delay * 2.0).min(10.0);
                             }
+                            attempt += 1;
                             continue;
                         }
 
@@ -555,15 +563,21 @@ impl LlmProvider for OpenAiCompatProvider {
                         item = tokio::time::timeout(self.read_timeout, byte_stream.next()) => item,
                     };
 
-                    let chunk_bytes = match next_item {
-                        Ok(Some(Ok(b))) => b,
+                    let (lines, is_eof_tail): (Vec<String>, bool) = match next_item {
+                        Ok(Some(Ok(b))) => (line_buf.push_bytes(&b), false),
                         Ok(Some(Err(err))) => {
                             yield ProviderChunk::Error {
                                 error: format!("{} stream read error: {err}", self.label()),
                             };
                             return;
                         }
-                        Ok(None) => break 'stream_loop,
+                        Ok(None) => {
+                            let tail = line_buf.finish().into_iter().collect::<Vec<_>>();
+                            if tail.is_empty() {
+                                break 'stream_loop;
+                            }
+                            (tail, true)
+                        }
                         Err(_) => {
                             yield ProviderChunk::Error {
                                 error: format!(
@@ -576,7 +590,7 @@ impl LlmProvider for OpenAiCompatProvider {
                         }
                     };
 
-                    for line in line_buf.push_bytes(&chunk_bytes) {
+                    for line in lines {
                         let trimmed = line.trim();
                         if trimmed.is_empty() {
                             continue;
@@ -733,7 +747,11 @@ impl LlmProvider for OpenAiCompatProvider {
                                     if let Some(name) = fn_delta.get("name").and_then(Value::as_str)
                                         && !name.is_empty()
                                     {
-                                        entry.name = name.to_string();
+                                        if entry.name.is_empty() {
+                                            entry.name = name.to_string();
+                                        } else if entry.name != name {
+                                            entry.name.push_str(name);
+                                        }
                                     }
                                     if let Some(raw_args) = fn_delta.get("arguments") {
                                         if let Some(s) = raw_args.as_str() {
@@ -746,6 +764,9 @@ impl LlmProvider for OpenAiCompatProvider {
                             }
                         }
                     }
+                    if is_eof_tail {
+                        break 'stream_loop;
+                    }
                 }
 
                 if should_retry {
@@ -757,6 +778,7 @@ impl LlmProvider for OpenAiCompatProvider {
                         }
                         retry_delay = (retry_delay * 2.0).min(10.0);
                     }
+                    attempt += 1;
                     continue;
                 }
 
@@ -776,6 +798,7 @@ impl LlmProvider for OpenAiCompatProvider {
 
                 let mut tool_calls: Vec<ToolCall> = partial_calls
                     .into_values()
+                    .filter(|p| !p.name.trim().is_empty())
                     .map(|p| ToolCall::function(p.id, p.name, p.arguments))
                     .collect();
 
