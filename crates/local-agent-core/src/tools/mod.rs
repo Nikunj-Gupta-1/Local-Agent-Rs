@@ -1,13 +1,17 @@
+pub mod documents;
 pub mod editing;
 pub mod files;
 pub mod guard;
 pub mod memory;
+pub mod net_diff;
 pub mod notify;
+pub mod process;
 pub mod shell;
+pub mod skill_script;
 pub mod web;
 pub mod writer;
 
-use crate::types::ToolCall;
+use crate::types::{ToolCall, ToolGroup};
 use serde_json::{json, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,10 +23,13 @@ pub enum ToolSubset {
 
 pub const PLANNER_TOOL_NAMES: &[&str] = &[
     "list_dir",
+    "list_tree",
     "find_similar_files",
     "search_in_files",
     "stat_file",
     "read_file",
+    "read_scratchpad",
+    "read_history",
     "recall_memory",
     "ask_user",
 ];
@@ -34,25 +41,52 @@ pub const CRITIC_TOOL_NAMES: &[&str] = &[
     "stat_file",
     "read_file",
     "read_file_lines",
+    "read_scratchpad",
+    "read_history",
     "list_dir",
+    "list_tree",
     "search_in_files",
+    "diff_files",
 ];
 
-pub const MUTATING_TOOL_NAMES: &[&str] = &["run_command", "write_file", "edit_file_lines"];
+pub const MUTATING_TOOL_NAMES: &[&str] = &[
+    "run_command",
+    "run_skill_script",
+    "write_file",
+    "edit_file",
+    "edit_file_lines",
+    "move_file",
+    "copy_file",
+    "delete_file",
+    "make_dir",
+    "start_process",
+    "download_file",
+    "clipboard_write",
+];
 
 pub fn is_mutating_tool(name: &str) -> bool {
     MUTATING_TOOL_NAMES.contains(&name)
 }
 
-/// Core 13 workspace tool schemas (kept exact for compatibility; use `tools_schema_for`
-/// to include dynamic Web and Skills tools when enabled).
+/// Core workspace tool schemas (backward-compatible helper).
 pub fn tools_schema(subset: ToolSubset) -> Vec<Value> {
-    tools_schema_for(subset, false, false)
+    tools_schema_with_groups(subset, false, false, &[])
 }
 
-/// Dynamic tool schema builder: omits disabled Web / Skills tools so zero schema tokens are wasted.
+/// Dynamic tool schema builder without extra on-demand groups (backward-compatible helper).
 pub fn tools_schema_for(subset: ToolSubset, web_enabled: bool, skills_enabled: bool) -> Vec<Value> {
-    let all = vec![
+    tools_schema_with_groups(subset, web_enabled, skills_enabled, &[])
+}
+
+/// Full dynamic tool schema builder: always includes permanent core tools, plus Web/Skills tools
+/// when enabled, plus only the Router-activated / pinned On-Demand `ToolGroup`s so zero schema tokens are wasted.
+pub fn tools_schema_with_groups(
+    subset: ToolSubset,
+    web_enabled: bool,
+    skills_enabled: bool,
+    active_groups: &[ToolGroup],
+) -> Vec<Value> {
+    let mut all = vec![
         json!({
             "type": "function",
             "function": {
@@ -64,6 +98,21 @@ pub fn tools_schema_for(subset: ToolSubset, web_enabled: bool, skills_enabled: b
                         "path": {"type": "string", "description": "Directory path to list (relative to workspace root or absolute)"}
                     },
                     "required": ["path"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "list_tree",
+                "description": "Render a bounded recursive directory tree (skips .git, node_modules, target) in a single call.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Root directory path (defaults to workspace root)"},
+                        "max_depth": {"type": "integer", "description": "Max recursion depth (1-8, default 3)"},
+                        "max_entries": {"type": "integer", "description": "Max entries to return (default 150)"}
+                    }
                 }
             }
         }),
@@ -86,13 +135,14 @@ pub fn tools_schema_for(subset: ToolSubset, web_enabled: bool, skills_enabled: b
             "type": "function",
             "function": {
                 "name": "search_in_files",
-                "description": "Search text or regex patterns inside workspace files (ripgrep-style, respects .gitignore). Returns matching file paths, line numbers, and snippets.",
+                "description": "Search text or regex patterns inside workspace files (ripgrep-style, respects .gitignore). Returns matching paths, exact line numbers, and optional surrounding context lines.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "query": {"type": "string", "description": "Literal text or regex pattern to search for"},
                         "root": {"type": "string", "description": "Directory to search inside (defaults to workspace root)"},
-                        "file_glob": {"type": "string", "description": "Optional filename glob filter, e.g. '*.rs' or '*.py'"}
+                        "file_glob": {"type": "string", "description": "Optional filename glob filter, e.g. '*.rs' or '*.py'"},
+                        "context_lines": {"type": "integer", "description": "Optional number of surrounding context lines before/after each match (0-5, default 0)"}
                     },
                     "required": ["query"]
                 }
@@ -102,11 +152,12 @@ pub fn tools_schema_for(subset: ToolSubset, web_enabled: bool, skills_enabled: b
             "type": "function",
             "function": {
                 "name": "read_file",
-                "description": "Read full text content of a small file (<20KB).",
+                "description": "Read full text content of a small file (<20KB). Returns 1-indexed line numbers (`   1 | ...`) by default so you never need to guess line numbers.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "path": {"type": "string", "description": "File path to read"}
+                        "path": {"type": "string", "description": "File path to read"},
+                        "include_line_numbers": {"type": "boolean", "description": "Prefix each line with its 1-indexed line number (default true)"}
                     },
                     "required": ["path"]
                 }
@@ -116,13 +167,14 @@ pub fn tools_schema_for(subset: ToolSubset, web_enabled: bool, skills_enabled: b
             "type": "function",
             "function": {
                 "name": "read_file_lines",
-                "description": "Read an inclusive 1-indexed line range from a file. Context-efficient for larger files.",
+                "description": "Read an inclusive 1-indexed line range from a file with exact line number prefixes (`  20 | ...`) by default. Context-efficient for larger files.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "path": {"type": "string", "description": "File path to read"},
                         "start_line": {"type": "integer", "description": "First line to read (1-indexed)"},
-                        "end_line": {"type": "integer", "description": "Last line to read (inclusive)"}
+                        "end_line": {"type": "integer", "description": "Last line to read (inclusive)"},
+                        "include_line_numbers": {"type": "boolean", "description": "Prefix each line with its 1-indexed line number (default true)"}
                     },
                     "required": ["path", "start_line", "end_line"]
                 }
@@ -132,7 +184,7 @@ pub fn tools_schema_for(subset: ToolSubset, web_enabled: bool, skills_enabled: b
             "type": "function",
             "function": {
                 "name": "stat_file",
-                "description": "Get file metadata (size, modified date, total lines) without reading content.",
+                "description": "Get file metadata (size, modified date, total lines, word count) without reading content.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -146,11 +198,13 @@ pub fn tools_schema_for(subset: ToolSubset, web_enabled: bool, skills_enabled: b
             "type": "function",
             "function": {
                 "name": "run_command",
-                "description": "Run a shell command inside the active workspace directory and return stdout, stderr, and exit code.",
+                "description": "Run a shell command inside the workspace (or optional cwd subdirectory) and return stdout, stderr, and exit code. On Windows defaults to PowerShell (use ';' not '&&'), or set shell='cmd' or shell='wsl'.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "cmd": {"type": "string", "description": "Shell command to execute"}
+                        "cmd": {"type": "string", "description": "Shell command to execute"},
+                        "cwd": {"type": "string", "description": "Optional working subdirectory inside the workspace"},
+                        "shell": {"type": "string", "description": "Optional shell selector: 'powershell' (default on Windows), 'cmd', or 'wsl'"}
                     },
                     "required": ["cmd"]
                 }
@@ -160,7 +214,7 @@ pub fn tools_schema_for(subset: ToolSubset, web_enabled: bool, skills_enabled: b
             "type": "function",
             "function": {
                 "name": "write_file",
-                "description": "Create, overwrite, or append to a file inside the allowed workspace or output directory (subdirectories created automatically). Set append=true to build long documents/chapters incrementally without hitting output limits. Returns words_written and total_file_words.",
+                "description": "Create, overwrite, or append to a file inside the allowed workspace or output directory (subdirectories created automatically). Set append=true to build long documents/chapters incrementally. Returns words_written and total_file_words.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -175,8 +229,25 @@ pub fn tools_schema_for(subset: ToolSubset, web_enabled: bool, skills_enabled: b
         json!({
             "type": "function",
             "function": {
+                "name": "edit_file",
+                "description": "Preferred editing tool: replace an exact target text block inside an existing UTF-8 file (no line-number guessing). Include 1-2 surrounding lines if target appears multiple times.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "File path to edit"},
+                        "target": {"type": "string", "description": "Exact existing text to locate and replace (without line number prefixes)"},
+                        "replacement": {"type": "string", "description": "Exact replacement text"},
+                        "replace_all": {"type": "boolean", "description": "Replace every occurrence instead of requiring a unique match (default false)"}
+                    },
+                    "required": ["path", "target", "replacement"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
                 "name": "edit_file_lines",
-                "description": "Edit an existing UTF-8 text file by replacing an inclusive 1-indexed line range. Creates a backup before writing.",
+                "description": "Fallback line-range editor: replace an inclusive 1-indexed line range verified via read_file/read_file_lines. Prefer `edit_file` whenever possible.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -221,13 +292,44 @@ pub fn tools_schema_for(subset: ToolSubset, web_enabled: bool, skills_enabled: b
         json!({
             "type": "function",
             "function": {
-                "name": "update_scratchpad",
-                "description": "Update working memory: maintain a structured continuity_ledger (story bible, character states, plot beats, research notes), pin non-negotiable facts, or save discoveries and reminders.",
+                "name": "read_scratchpad",
+                "description": "Read the full, untruncated session scratchpad / working memory (goal, pinned_facts, rolling_summary, continuity_ledger, plan, files, discoveries, notes, evidence, user_prompts). Use whenever you need complete working memory details.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "continuity_ledger": {"type": "string", "description": "Structured running state (characters, plot summary, research facts, progress) to remember across turns/chapters"},
-                        "replace_ledger": {"type": "boolean", "description": "If true, replace continuity_ledger with this updated version; if false, append to it"},
+                        "section": {
+                            "type": "string",
+                            "description": "Optional section to read: 'all' (default), 'goal', 'pinned_facts', 'rolling_summary', 'continuity_ledger', 'plan', 'files', 'discoveries', 'notes', 'evidence', or 'user_prompts'"
+                        }
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "read_history",
+                "description": "Fetch or keyword-search earlier conversation turns (and optionally tool/plan/steering timeline highlights) from this session beyond the recent sliding window so you can confirm exact past user requests or outputs.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "last_n": {"type": "integer", "description": "Number of most recent messages/turns to return (default 8, max 30)"},
+                        "query": {"type": "string", "description": "Optional keyword filter to search earlier turns and timeline highlights"},
+                        "include_tools": {"type": "boolean", "description": "Include compact tool/plan/steering timeline highlights alongside chat messages (default false)"}
+                    }
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "update_scratchpad",
+                "description": "Update working memory: maintain a structured continuity_ledger (story bible, project state, plot beats, research notes), pin non-negotiable facts, or save discoveries and reminders.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "continuity_ledger": {"type": "string", "description": "Complete updated structured running state (replaces old ledger by default so it stays concise and non-duplicated)"},
+                        "replace_ledger": {"type": "boolean", "description": "If true (default), replace continuity_ledger with this updated version; set false only to append"},
                         "pinned_facts": {"type": "string", "description": "A hard user constraint or key fact to pin permanently"},
                         "key_discoveries": {"type": "string", "description": "New facts, findings, or architecture details"},
                         "notes": {"type": "string", "description": "Important reminders or next steps"}
@@ -251,7 +353,6 @@ pub fn tools_schema_for(subset: ToolSubset, web_enabled: bool, skills_enabled: b
         }),
     ];
 
-    let mut all = all;
     if web_enabled {
         all.push(json!({
             "type": "function",
@@ -284,12 +385,13 @@ pub fn tools_schema_for(subset: ToolSubset, web_enabled: bool, skills_enabled: b
             }
         }));
     }
+
     if skills_enabled {
         all.push(json!({
             "type": "function",
             "function": {
                 "name": "load_skill",
-                "description": "Load the full SKILL.md playbook instructions (and list bundled references/scripts) for an installed local Agent Skill.",
+                "description": "Load the full SKILL.md playbook instructions (plus exact skill_dir, references, and bundled scripts) for an installed local Agent Skill.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -303,13 +405,234 @@ pub fn tools_schema_for(subset: ToolSubset, web_enabled: bool, skills_enabled: b
             "type": "function",
             "function": {
                 "name": "search_skills",
-                "description": "Search all installed local Agent Skills by keyword when looking for a specialized workflow not listed in the top catalog.",
+                "description": "Search installed local Agent Skills by keyword when looking for a specialized workflow not listed in the top catalog.",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "query": {"type": "string", "description": "Keywords describing the task or domain"}
                     },
                     "required": ["query"]
+                }
+            }
+        }));
+        all.push(json!({
+            "type": "function",
+            "function": {
+                "name": "run_skill_script",
+                "description": "Run a bundled script from an installed skill's `scripts/` folder inside your workspace cwd. Automatically resolves absolute script path and runtime (.py -> python, .js/.cjs -> node, .ps1 -> PowerShell, .sh -> WSL bash).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "skill_name": {"type": "string", "description": "Exact installed skill name (e.g. 'docx', 'pdf', 'brainstorming')"},
+                        "script": {"type": "string", "description": "Script path inside the skill's scripts/ directory (e.g. 'scripts/office/validate.py')"},
+                        "args": {"type": "array", "items": {"type": "string"}, "description": "Optional CLI arguments passed to the script"},
+                        "cwd": {"type": "string", "description": "Optional working subdirectory inside workspace (defaults to workspace root)"}
+                    },
+                    "required": ["skill_name", "script"]
+                }
+            }
+        }));
+    }
+
+    // On-Demand Router-gated Tool Groups
+    if active_groups.contains(&ToolGroup::FileManagement) {
+        all.push(json!({
+            "type": "function",
+            "function": {
+                "name": "move_file",
+                "description": "Move or rename a file or directory inside the allowed workspace.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "from": {"type": "string", "description": "Source path"},
+                        "to": {"type": "string", "description": "Destination path"}
+                    },
+                    "required": ["from", "to"]
+                }
+            }
+        }));
+        all.push(json!({
+            "type": "function",
+            "function": {
+                "name": "copy_file",
+                "description": "Copy a file or directory (recursively) inside the allowed workspace.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "from": {"type": "string", "description": "Source path"},
+                        "to": {"type": "string", "description": "Destination path"}
+                    },
+                    "required": ["from", "to"]
+                }
+            }
+        }));
+        all.push(json!({
+            "type": "function",
+            "function": {
+                "name": "delete_file",
+                "description": "Delete a file or directory inside the allowed workspace (requires recursive=true for non-empty directories).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Path to delete"},
+                        "recursive": {"type": "boolean", "description": "Required when deleting a non-empty directory (default false)"}
+                    },
+                    "required": ["path"]
+                }
+            }
+        }));
+        all.push(json!({
+            "type": "function",
+            "function": {
+                "name": "make_dir",
+                "description": "Create a directory (and missing parent directories) inside the allowed workspace.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Directory path to create"}
+                    },
+                    "required": ["path"]
+                }
+            }
+        }));
+    }
+
+    if active_groups.contains(&ToolGroup::BackgroundProcesses) {
+        all.push(json!({
+            "type": "function",
+            "function": {
+                "name": "start_process",
+                "description": "Start a long-running background process (e.g. dev server, watcher, build daemon) and return its process_id and initial output without hanging.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "cmd": {"type": "string", "description": "Command to launch in the background"},
+                        "cwd": {"type": "string", "description": "Optional working subdirectory inside workspace"},
+                        "shell": {"type": "string", "description": "Optional shell: 'powershell' (default), 'cmd', or 'wsl'"}
+                    },
+                    "required": ["cmd"]
+                }
+            }
+        }));
+        all.push(json!({
+            "type": "function",
+            "function": {
+                "name": "read_process_output",
+                "description": "Read recent stdout/stderr logs and running/exit status for a background process started via start_process.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "process_id": {"type": "string", "description": "The process_id returned by start_process"},
+                        "max_chars": {"type": "integer", "description": "Max trailing characters to return (default 4000)"}
+                    },
+                    "required": ["process_id"]
+                }
+            }
+        }));
+        all.push(json!({
+            "type": "function",
+            "function": {
+                "name": "stop_process",
+                "description": "Terminate a background process (and its child tree) started via start_process.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "process_id": {"type": "string", "description": "The process_id to terminate"}
+                    },
+                    "required": ["process_id"]
+                }
+            }
+        }));
+    }
+
+    if active_groups.contains(&ToolGroup::ApiAndDiff) || subset == ToolSubset::CriticReadOnly {
+        all.push(json!({
+            "type": "function",
+            "function": {
+                "name": "diff_files",
+                "description": "Generate a unified diff comparing two workspace files.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path_a": {"type": "string", "description": "Original / first file path"},
+                        "path_b": {"type": "string", "description": "Modified / second file path"}
+                    },
+                    "required": ["path_a", "path_b"]
+                }
+            }
+        }));
+    }
+    if active_groups.contains(&ToolGroup::ApiAndDiff) {
+        all.push(json!({
+            "type": "function",
+            "function": {
+                "name": "http_request",
+                "description": "Make an HTTP request (GET, POST, PUT, PATCH, DELETE) to a local dev server (e.g. http://localhost:3000/health) or REST API without shell escaping issues.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "method": {"type": "string", "description": "HTTP method (default GET)"},
+                        "url": {"type": "string", "description": "Target http:// or https:// URL"},
+                        "headers": {"type": "object", "description": "Optional map of HTTP request headers"},
+                        "body": {"type": "string", "description": "Optional raw/JSON request body string"},
+                        "timeout_secs": {"type": "integer", "description": "Timeout in seconds (default 15)"}
+                    },
+                    "required": ["url"]
+                }
+            }
+        }));
+    }
+
+    if active_groups.contains(&ToolGroup::DocumentsAndOs) {
+        all.push(json!({
+            "type": "function",
+            "function": {
+                "name": "read_document",
+                "description": "Extract clean text natively from .pdf, .docx, .xlsx, .csv, or .tsv files inside the workspace without external scripts.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Path to .pdf, .docx, .xlsx, .csv, or .tsv file"},
+                        "max_chars": {"type": "integer", "description": "Maximum characters to extract (default 12000)"}
+                    },
+                    "required": ["path"]
+                }
+            }
+        }));
+        all.push(json!({
+            "type": "function",
+            "function": {
+                "name": "download_file",
+                "description": "Download a file from an http:// or https:// URL directly into the workspace (max 25 MB).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string", "description": "Source URL"},
+                        "path": {"type": "string", "description": "Destination file path inside the workspace"}
+                    },
+                    "required": ["url", "path"]
+                }
+            }
+        }));
+        all.push(json!({
+            "type": "function",
+            "function": {
+                "name": "clipboard_read",
+                "description": "Read the current text contents of the system clipboard.",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        }));
+        all.push(json!({
+            "type": "function",
+            "function": {
+                "name": "clipboard_write",
+                "description": "Write text to the system clipboard.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "text": {"type": "string", "description": "Text to copy to clipboard"}
+                    },
+                    "required": ["text"]
                 }
             }
         }));
@@ -438,6 +761,71 @@ pub fn summarize_tool_result(name: &str, result: &Value) -> String {
                 names.join(", ")
             )
         }
+        "read_scratchpad" => format!(
+            "read_scratchpad({}) -> ok",
+            result.get("section").and_then(Value::as_str).unwrap_or("all")
+        ),
+        "read_history" => format!(
+            "read_history -> {} message(s)",
+            result.get("count").and_then(Value::as_u64).unwrap_or(0)
+        ),
+        "list_tree" => format!(
+            "list_tree({}) -> {} entries",
+            result.get("path").and_then(Value::as_str).unwrap_or(""),
+            result.get("shown_entries").and_then(Value::as_u64).unwrap_or(0)
+        ),
+        "edit_file" => format!(
+            "edit_file({}) -> {} replacement(s)",
+            result.get("path").and_then(Value::as_str).unwrap_or(""),
+            result.get("replacements").and_then(Value::as_u64).unwrap_or(1)
+        ),
+        "run_skill_script" => format!(
+            "run_skill_script({}/{}) -> exit={}",
+            result.get("skill").and_then(Value::as_str).unwrap_or(""),
+            result.get("script").and_then(Value::as_str).unwrap_or(""),
+            result.get("exit_code").and_then(Value::as_i64).unwrap_or(0)
+        ),
+        "move_file" | "copy_file" => format!(
+            "{name}({} -> {})",
+            result.get("from").and_then(Value::as_str).unwrap_or(""),
+            result.get("to").and_then(Value::as_str).unwrap_or("")
+        ),
+        "delete_file" => format!(
+            "delete_file({})",
+            result.get("deleted").and_then(Value::as_str).unwrap_or("")
+        ),
+        "make_dir" => format!(
+            "make_dir({})",
+            result.get("path").and_then(Value::as_str).unwrap_or("")
+        ),
+        "start_process" | "read_process_output" | "stop_process" => format!(
+            "{name}({}) -> running={}",
+            result.get("process_id").and_then(Value::as_str).unwrap_or(""),
+            result.get("running").and_then(Value::as_bool).unwrap_or(false)
+        ),
+        "http_request" => format!(
+            "http_request({} {}) -> status={}",
+            result.get("method").and_then(Value::as_str).unwrap_or("GET"),
+            result.get("url").and_then(Value::as_str).unwrap_or(""),
+            result.get("status").and_then(Value::as_u64).unwrap_or(0)
+        ),
+        "diff_files" => format!(
+            "diff_files({}, {}) -> identical={}",
+            result.get("path_a").and_then(Value::as_str).unwrap_or(""),
+            result.get("path_b").and_then(Value::as_str).unwrap_or(""),
+            result.get("identical").and_then(Value::as_bool).unwrap_or(false)
+        ),
+        "read_document" => format!(
+            "read_document({}) -> {} ({} chars)",
+            result.get("path").and_then(Value::as_str).unwrap_or(""),
+            result.get("format").and_then(Value::as_str).unwrap_or("doc"),
+            result.get("total_chars").and_then(Value::as_u64).unwrap_or(0)
+        ),
+        "download_file" => format!(
+            "download_file({}) -> {}B",
+            result.get("path").and_then(Value::as_str).unwrap_or(""),
+            result.get("bytes_written").and_then(Value::as_u64).unwrap_or(0)
+        ),
         "find_similar_files" => {
             let paths: Vec<&str> = result
                 .get("matches")
@@ -592,8 +980,17 @@ mod tests {
         let all = tools_schema(ToolSubset::All);
         let planner = tools_schema(ToolSubset::PlannerReadOnly);
         let critic = tools_schema(ToolSubset::CriticReadOnly);
-        assert_eq!(all.len(), 13);
+        assert_eq!(all.len(), 17);
         assert_eq!(planner.len(), PLANNER_TOOL_NAMES.len());
         assert_eq!(critic.len(), CRITIC_TOOL_NAMES.len());
+
+        let with_groups = tools_schema_with_groups(
+            ToolSubset::All,
+            true,
+            true,
+            &ToolGroup::ALL,
+        );
+        // 17 core + 2 web + 3 skills + 4 file_mgmt + 3 bg_proc + 2 api_diff + 4 docs_os = 35
+        assert_eq!(with_groups.len(), 35);
     }
 }

@@ -5,6 +5,159 @@ use chrono::Local;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
+/// Compute before/after `DiffPreview` for exact search-and-replace `edit_file` HITL cards.
+pub fn preview_search_replace_diff(
+    path: &str,
+    target: &str,
+    replacement: &str,
+    replace_all: bool,
+    roots: &[PathBuf],
+) -> Result<Option<DiffPreview>, GuardError> {
+    let p = guard_path(path, roots)?;
+    if !p.is_file() || target.is_empty() {
+        return Ok(None);
+    }
+    let Ok(original_text) = std::fs::read_to_string(&p) else {
+        return Ok(None);
+    };
+    let (norm_orig, norm_target, norm_repl) = normalize_for_match(&original_text, target, replacement);
+    let matches: Vec<usize> = norm_orig.match_indices(&norm_target).map(|(i, _)| i).collect();
+    if matches.is_empty() || (!replace_all && matches.len() > 1) {
+        return Ok(None);
+    }
+
+    let first_byte = matches[0];
+    let start_line = norm_orig[..first_byte].bytes().filter(|&b| b == b'\n').count() + 1;
+    let lines: Vec<String> = norm_orig.lines().map(String::from).collect();
+    let target_line_count = norm_target.lines().count().max(1);
+    let clamped_end = (start_line - 1 + target_line_count).min(lines.len());
+    let ctx_before_start = (start_line - 1).saturating_sub(3);
+    let ctx_after_end = (clamped_end + 3).min(lines.len());
+
+    const MAX_LINES: usize = 80;
+    let removed_all: Vec<String> = norm_target.lines().map(String::from).collect();
+    let added_all: Vec<String> = norm_repl.lines().map(String::from).collect();
+    let truncated = removed_all.len() > MAX_LINES || added_all.len() > MAX_LINES || matches.len() > 1;
+
+    Ok(Some(DiffPreview {
+        path: p.to_string_lossy().to_string(),
+        is_new_file: false,
+        start_line,
+        context_before: lines[ctx_before_start..(start_line - 1)].to_vec(),
+        removed_lines: removed_all.into_iter().take(MAX_LINES).collect(),
+        added_lines: added_all.into_iter().take(MAX_LINES).collect(),
+        context_after: lines[clamped_end..ctx_after_end].to_vec(),
+        truncated,
+    }))
+}
+
+fn normalize_for_match(orig: &str, target: &str, replacement: &str) -> (String, String, String) {
+    if orig.contains(target) {
+        return (orig.to_string(), target.to_string(), replacement.to_string());
+    }
+    // Tolerate CRLF vs LF mismatch seamlessly while preserving file's line ending style on write.
+    (
+        orig.replace("\r\n", "\n"),
+        target.replace("\r\n", "\n"),
+        replacement.replace("\r\n", "\n"),
+    )
+}
+
+/// Exact search-and-replace file edit (eliminates line-number estimation errors).
+pub fn edit_file(
+    path: &str,
+    target: &str,
+    replacement: &str,
+    replace_all: bool,
+    roots: &[PathBuf],
+) -> Result<Value, GuardError> {
+    let p = guard_path(path, roots)?;
+    if p.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(SCRATCHPAD_NAME))
+    {
+        return Err(GuardError::InvalidTraversal(
+            "Direct edits to scratchpad.md are forbidden; use update_scratchpad instead."
+                .to_string(),
+        ));
+    }
+    if !p.exists() {
+        return Ok(json!({"ok": false, "error": format!("File does not exist: {path}")}));
+    }
+    if !p.is_file() {
+        return Ok(json!({"ok": false, "error": format!("Not a file: {path}")}));
+    }
+    if target.is_empty() {
+        return Ok(json!({"ok": false, "error": "target cannot be empty"}));
+    }
+
+    let original_text = match std::fs::read_to_string(&p) {
+        Ok(t) => t,
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+            return Ok(json!({"ok": false, "error": "File is not valid UTF-8 text"}));
+        }
+        Err(err) => return Ok(json!({"ok": false, "error": err.to_string()})),
+    };
+
+    let had_crlf = original_text.contains("\r\n");
+    let (norm_orig, norm_target, norm_repl) =
+        normalize_for_match(&original_text, target, replacement);
+
+    let match_offsets: Vec<usize> = norm_orig
+        .match_indices(&norm_target)
+        .map(|(idx, _)| idx)
+        .collect();
+    if match_offsets.is_empty() {
+        return Ok(json!({
+            "ok": false,
+            "error": "Target text not found in file. Call read_file (which includes exact line numbers) and copy the exact target lines verbatim, including indentation.",
+            "path": p.to_string_lossy(),
+        }));
+    }
+    let match_lines: Vec<usize> = match_offsets
+        .iter()
+        .map(|&off| norm_orig[..off].bytes().filter(|&b| b == b'\n').count() + 1)
+        .collect();
+
+    if !replace_all && match_offsets.len() > 1 {
+        return Ok(json!({
+            "ok": false,
+            "error": format!(
+                "Target text matched {} times (at lines {:?}). Include 1-2 surrounding lines in `target` to make it unique, or set replace_all=true.",
+                match_offsets.len(),
+                match_lines
+            ),
+            "match_lines": match_lines,
+            "path": p.to_string_lossy(),
+        }));
+    }
+
+    let replaced_count = if replace_all { match_offsets.len() } else { 1 };
+    let updated_lf = if replace_all {
+        norm_orig.replace(&norm_target, &norm_repl)
+    } else {
+        norm_orig.replacen(&norm_target, &norm_repl, 1)
+    };
+    let final_text = if had_crlf && !updated_lf.contains("\r\n") {
+        updated_lf.replace('\n', "\r\n")
+    } else {
+        updated_lf
+    };
+
+    if let Err(err) = std::fs::write(&p, final_text.as_bytes()) {
+        return Ok(json!({"ok": false, "error": err.to_string()}));
+    }
+
+    let new_line_count = final_text.lines().count();
+    Ok(json!({
+        "ok": true,
+        "path": p.to_string_lossy(),
+        "replacements": replaced_count,
+        "matched_lines": match_lines,
+        "new_line_count": new_line_count,
+    }))
+}
+
 /// Generate a crisp before/after diff with 3 context lines for HITL approval cards (F4).
 pub fn preview_edit_diff(
     path: &str,
@@ -188,6 +341,38 @@ mod tests {
             "line1\nupdated2\nupdated3\nline4\n"
         );
         assert!(res["backup_path"].as_str().is_some());
+
+        // Exact search-and-replace edit_file tests
+        let sr_diff = preview_search_replace_diff(
+            &f_in.to_string_lossy(),
+            "updated2\nupdated3",
+            "exact2\nexact3",
+            false,
+            &roots,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(sr_diff.start_line, 2);
+        assert_eq!(sr_diff.removed_lines, vec!["updated2", "updated3"]);
+        assert_eq!(sr_diff.added_lines, vec!["exact2", "exact3"]);
+
+        let sr = edit_file(
+            &f_in.to_string_lossy(),
+            "updated2\nupdated3",
+            "exact2\nexact3",
+            false,
+            &roots,
+        )
+        .unwrap();
+        assert_eq!(sr["ok"], true);
+        assert_eq!(sr["replacements"], 1);
+        assert_eq!(
+            std::fs::read_to_string(&f_in).unwrap(),
+            "line1\nexact2\nexact3\nline4\n"
+        );
+
+        let miss = edit_file(&f_in.to_string_lossy(), "does-not-exist", "x", false, &roots).unwrap();
+        assert_eq!(miss["ok"], false);
 
         assert!(edit_file_lines(&f_out.to_string_lossy(), 1, 1, "hacked", &roots, false).is_err());
     }

@@ -122,6 +122,15 @@ pub struct AgentLoopConfig {
     pub observation_offload_bytes: usize,
     pub ollama_embeddings: bool,
     pub debug_level: u8,
+    /// Optional secondary provider for fast background agents (Capability Router + Compactor).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper_provider: Option<ProviderKind>,
+    /// Optional model name on `helper_provider` (defaults to provider's configured model if empty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper_model: Option<String>,
+    /// Whether `edit_file_lines` writes `.bak` files next to edited files (default false — clean workspaces).
+    #[serde(default)]
+    pub create_edit_backups: bool,
 }
 
 impl Default for AgentLoopConfig {
@@ -145,6 +154,9 @@ impl Default for AgentLoopConfig {
             observation_offload_bytes: 2_000,
             ollama_embeddings: true,
             debug_level: 1,
+            helper_provider: None,
+            helper_model: None,
+            create_edit_backups: false,
         }
     }
 }
@@ -183,6 +195,14 @@ pub struct SkillsConfig {
     pub enabled: bool,
     pub disabled_skills: Vec<String>,
     pub max_catalog_entries: usize,
+    /// Automatically run the Deep Mode Capability Router (skills + on-demand tool groups).
+    pub router_enabled: bool,
+    /// Maximum number of top Router-selected skills to auto-inject directly into prompt context.
+    pub max_injected_skills: usize,
+    /// Total character budget for auto-injected skill bodies (~12,000 chars ≈ 3k tokens).
+    pub max_injected_chars: usize,
+    /// Keep Light Mode lean by exposing only built-in skills unless manually overridden per session.
+    pub light_mode_builtin_only: bool,
 }
 
 impl Default for SkillsConfig {
@@ -191,6 +211,10 @@ impl Default for SkillsConfig {
             enabled: true,
             disabled_skills: Vec::new(),
             max_catalog_entries: 16,
+            router_enabled: true,
+            max_injected_skills: 2,
+            max_injected_chars: 12_000,
+            light_mode_builtin_only: true,
         }
     }
 }

@@ -114,11 +114,37 @@ pub fn write_file(
     }
 
     let res = if append {
+        let needs_separator = if !content.is_empty()
+            && !content.starts_with('\n')
+            && !content.starts_with('\r')
+        {
+            std::fs::File::open(&target)
+                .ok()
+                .and_then(|mut f| {
+                    use std::io::{Read, Seek, SeekFrom};
+                    let len = f.metadata().ok()?.len();
+                    if len == 0 {
+                        return Some(false);
+                    }
+                    f.seek(SeekFrom::End(-1)).ok()?;
+                    let mut last = [0u8; 1];
+                    f.read_exact(&mut last).ok()?;
+                    Some(last[0] != b'\n')
+                })
+                .unwrap_or(false)
+        } else {
+            false
+        };
         OpenOptions::new()
             .create(true)
             .append(true)
             .open(&target)
-            .and_then(|mut f| f.write_all(content.as_bytes()))
+            .and_then(|mut f| {
+                if needs_separator {
+                    f.write_all(b"\n")?;
+                }
+                f.write_all(content.as_bytes())
+            })
     } else {
         std::fs::write(&target, content.as_bytes())
     };
@@ -164,5 +190,38 @@ mod tests {
 
         assert!(write_file("../escape.txt", "bad", false, std::slice::from_ref(&ws), &out).is_err());
         assert!(write_file("scratchpad.md", "bad", false, std::slice::from_ref(&ws), &out).is_err());
+    }
+
+    #[test]
+    fn append_inserts_newline_boundary_only_when_needed() {
+        let td = tempfile::tempdir().unwrap();
+        let ws = td.path().join("ws");
+        let out = td.path().join("out");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        // Append to new file should not insert a leading newline
+        write_file("story.md", "Scene One.", true, std::slice::from_ref(&ws), &out).unwrap();
+        assert_eq!(std::fs::read_to_string(ws.join("story.md")).unwrap(), "Scene One.");
+
+        // Appending without trailing/leading newline inserts a single '\n'
+        write_file("story.md", "## Scene Two", true, std::slice::from_ref(&ws), &out).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(ws.join("story.md")).unwrap(),
+            "Scene One.\n## Scene Two"
+        );
+
+        // Appending content that already starts with '\n' adds no duplicate newline
+        write_file("story.md", "\nParagraph two.\n", true, std::slice::from_ref(&ws), &out).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(ws.join("story.md")).unwrap(),
+            "Scene One.\n## Scene Two\nParagraph two.\n"
+        );
+
+        // Existing file already ends with '\n' -> no extra newline inserted
+        write_file("story.md", "End.", true, std::slice::from_ref(&ws), &out).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(ws.join("story.md")).unwrap(),
+            "Scene One.\n## Scene Two\nParagraph two.\nEnd."
+        );
     }
 }

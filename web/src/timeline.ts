@@ -28,6 +28,72 @@ export function historyToTimeline(history: ChatMessage[]): TimelineItem[] {
 }
 
 /**
+ * Replay stored `sessions.db` `timeline_events` into rich TimelineItems (preserving thoughts,
+ * tool calls, plans, Critic verdicts, Capability Router pills, AskUser Q&A, and steers).
+ * Falls back cleanly to `historyToTimeline` for legacy sessions that only stored user/assistant pairs.
+ */
+export function storedEventsToTimeline(
+  events: unknown[] | undefined | null,
+  fallbackHistory: ChatMessage[]
+): TimelineItem[] {
+  if (!Array.isArray(events) || events.length === 0) {
+    return historyToTimeline(fallbackHistory);
+  }
+  const hasRich = events.some((e) => {
+    if (!e || typeof e !== 'object') return false;
+    const t = (e as Record<string, unknown>).type;
+    return typeof t === 'string' && t !== 'user_prompt' && t !== 'assistant_reply';
+  });
+  if (!hasRich) {
+    return historyToTimeline(fallbackHistory);
+  }
+
+  let items: TimelineItem[] = [];
+  for (const raw of events) {
+    if (!raw || typeof raw !== 'object') continue;
+    const obj = raw as Record<string, unknown>;
+    const t = obj.type;
+    if (typeof t !== 'string') continue;
+
+    // Legacy user_prompt / assistant_reply mixed into an older session before v1.6.1 upgrade
+    if (t === 'user_prompt' && typeof obj.content === 'string' && obj.content.trim()) {
+      items = [
+        ...sealOpenBlocks(items),
+        {
+          id: nextTimelineId('user'),
+          kind: 'user',
+          content: obj.content,
+          timestamp: typeof obj.timestamp === 'string' ? obj.timestamp : undefined,
+        },
+      ];
+      continue;
+    }
+    if (t === 'assistant_reply' && typeof obj.content === 'string' && obj.content.trim()) {
+      items = [
+        ...sealOpenBlocks(items),
+        {
+          id: nextTimelineId('asst'),
+          kind: 'assistant',
+          content: obj.content,
+          streaming: false,
+        },
+      ];
+      continue;
+    }
+    if (t === 'hitl_resolved' && typeof obj.action_id === 'string') {
+      items = markHitlResolved(items, obj.action_id, {
+        approved: typeof obj.approved === 'boolean' ? obj.approved : true,
+        feedback: typeof obj.feedback === 'string' ? obj.feedback : undefined,
+        answer: typeof obj.answer === 'string' ? obj.answer : undefined,
+      });
+      continue;
+    }
+    items = applyAgentEvent(items, obj as AgentEvent);
+  }
+  return sealOpenBlocks(items, true);
+}
+
+/**
  * Seal any open streaming thinking/assistant blocks so chronological order stays exact
  * across multi-tool turns. When `finalizeRun` is true, also resolves stale running ToolCards
  * and pending HITL cards left behind by an interrupted/aborted run.
@@ -270,6 +336,10 @@ export function applyAgentEvent(prev: TimelineItem[], ev: AgentEvent): TimelineI
     }
 
     case 'tool_result': {
+      // `AskUserCard` already displays the question + user's answer cleanly
+      if (ev.name === 'ask_user') {
+        return prev;
+      }
       const sealed = sealOpenBlocks(prev);
       for (let i = sealed.length - 1; i >= 0; i -= 1) {
         const it = sealed[i];
@@ -305,6 +375,18 @@ export function applyAgentEvent(prev: TimelineItem[], ev: AgentEvent): TimelineI
           actionId: ev.action_id,
           question: ev.question,
           status: 'pending',
+        },
+      ];
+    }
+
+    case 'user_steered': {
+      return [
+        ...sealOpenBlocks(prev),
+        {
+          id: nextTimelineId('steer'),
+          kind: 'user_steered',
+          message: ev.message,
+          timestamp: ev.timestamp,
         },
       ];
     }
@@ -357,6 +439,22 @@ export function applyAgentEvent(prev: TimelineItem[], ev: AgentEvent): TimelineI
           kind: 'skill_loaded',
           name: ev.name,
           source: ev.source,
+        },
+      ];
+    }
+
+    case 'capabilities_routed': {
+      return [
+        ...sealOpenBlocks(prev),
+        {
+          id: nextTimelineId('cap_route'),
+          kind: 'capabilities_routed',
+          phase: ev.phase,
+          activeSkills: ev.active_skills ?? [],
+          injectedSkills: ev.injected_skills ?? [],
+          activeToolGroups: ev.active_tool_groups ?? [],
+          reasoning: ev.reasoning ?? '',
+          missingSuggestions: ev.missing_suggestions ?? [],
         },
       ];
     }

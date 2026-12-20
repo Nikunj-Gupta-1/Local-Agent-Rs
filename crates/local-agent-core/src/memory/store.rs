@@ -394,10 +394,26 @@ impl MemoryStore {
         // 1. Fast native SQLite FTS5 BM25 scores (bm25() returns negative values; negate for positive rank)
         let mut fts_scores: HashMap<i64, f64> = HashMap::new();
         let mut unique_terms = HashSet::new();
-        let fts_terms: Vec<String> = q_tokens
+        let content_terms: Vec<String> = q_tokens
             .iter()
+            .filter(|t| !is_memory_stopword(t))
             .filter(|t| unique_terms.insert((*t).clone()))
             .take(32)
+            .cloned()
+            .collect();
+        let effective_terms: Vec<String> = if content_terms.is_empty() {
+            let mut seen = HashSet::new();
+            q_tokens
+                .iter()
+                .filter(|t| seen.insert((*t).clone()))
+                .take(16)
+                .cloned()
+                .collect()
+        } else {
+            content_terms
+        };
+        let fts_terms: Vec<String> = effective_terms
+            .iter()
             .map(|t| format!("\"{}\"", t.replace('"', "")))
             .collect();
 
@@ -417,8 +433,6 @@ impl MemoryStore {
                 }
             }
         }
-
-        let max_bm25 = fts_scores.values().copied().fold(0.0f64, f64::max);
 
         // 2. Load candidate rows (scoped to project + global KB) and fuse FTS5 BM25 + packed f32 cosine
         struct RowData {
@@ -478,33 +492,57 @@ impl MemoryStore {
             }
         }
 
+        let max_bm25 = fts_scores.values().copied().fold(0.0f64, f64::max);
+
         let mut q_trigram_lazy: Option<Vec<f32>> = None;
         let mut scored: Vec<MemoryItem> = Vec::new();
         for row in rows_out {
             let raw_b = fts_scores.get(&row.rowid).copied().unwrap_or(0.0);
-            let mut bm25_norm = if raw_b > 0.0 {
-                raw_b / (raw_b + 1.2)
+            let row_tokens: HashSet<String> = tokenize(&row.content).into_iter().collect();
+            let matched_terms = effective_terms
+                .iter()
+                .filter(|t| row_tokens.contains(*t))
+                .count();
+            let coverage = if effective_terms.is_empty() {
+                0.0
+            } else {
+                (matched_terms as f64 / effective_terms.len().min(4) as f64).min(1.0)
+            };
+
+            let bm25_norm = if raw_b > 0.0 && matched_terms > 0 {
+                let mut base = raw_b / (raw_b + 1.2);
+                if max_bm25 > 0.0 {
+                    base = base.max(0.85 * (raw_b / max_bm25));
+                }
+                base * (0.20 + 0.80 * coverage)
             } else {
                 0.0
             };
-            if max_bm25 > 0.0 && raw_b > 0.0 {
-                bm25_norm = bm25_norm.max(0.85 * (raw_b / max_bm25));
-            }
 
             let stored_emb = unpack_f32_blob(&row.embedding_blob);
-            let vec_score = if !q_emb.is_empty() && stored_emb.len() == q_emb.len() {
-                cosine_similarity(&q_emb, &stored_emb).max(0.0)
+            let (raw_vec, is_trigram) = if !q_emb.is_empty()
+                && stored_emb.len() == q_emb.len()
+                && q_emb.len() != FALLBACK_DIM
+            {
+                (cosine_similarity(&q_emb, &stored_emb).max(0.0), false)
             } else if stored_emb.len() == FALLBACK_DIM {
                 let q_tri = q_trigram_lazy.get_or_insert_with(|| trigram_embedding(trimmed));
-                cosine_similarity(q_tri, &stored_emb).max(0.0)
+                (cosine_similarity(q_tri, &stored_emb).max(0.0), true)
             } else if q_emb.len() == FALLBACK_DIM {
                 let fb = trigram_embedding(&row.content);
-                cosine_similarity(&q_emb, &fb).max(0.0)
+                (cosine_similarity(&q_emb, &fb).max(0.0), true)
             } else {
-                0.0
+                (0.0, true)
+            };
+            // Character-trigram cosine between two unrelated English sentences sits around ~0.40-0.55;
+            // subtract baseline when zero content terms overlap so unrelated memories never leak.
+            let vec_score = if is_trigram && matched_terms == 0 {
+                ((raw_vec - 0.58).max(0.0)) / 0.42
+            } else {
+                raw_vec
             };
 
-            let mut final_score = if raw_b > 0.0 {
+            let mut final_score = if bm25_norm > 0.0 {
                 (0.65 * bm25_norm) + (0.35 * vec_score)
             } else {
                 0.55 * vec_score
@@ -611,6 +649,82 @@ impl MemoryStore {
     }
 }
 
+fn is_memory_stopword(token: &str) -> bool {
+    matches!(
+        token,
+        "the"
+            | "and"
+            | "for"
+            | "with"
+            | "that"
+            | "this"
+            | "from"
+            | "into"
+            | "about"
+            | "your"
+            | "have"
+            | "what"
+            | "when"
+            | "where"
+            | "which"
+            | "there"
+            | "their"
+            | "would"
+            | "could"
+            | "should"
+            | "will"
+            | "just"
+            | "more"
+            | "also"
+            | "than"
+            | "then"
+            | "them"
+            | "they"
+            | "been"
+            | "were"
+            | "being"
+            | "some"
+            | "such"
+            | "only"
+            | "make"
+            | "write"
+            | "create"
+            | "build"
+            | "latest"
+            | "recent"
+            | "please"
+            | "help"
+            | "want"
+            | "need"
+            | "using"
+            | "based"
+            | "over"
+            | "after"
+            | "before"
+            | "between"
+            | "through"
+            | "during"
+            | "including"
+            | "structured"
+            | "detailed"
+            | "summary"
+            | "report"
+            | "briefing"
+            | "research"
+            | "developments"
+            | "development"
+            | "reply"
+            | "briefly"
+            | "number"
+            | "answer"
+            | "question"
+            | "explain"
+            | "tell"
+            | "show"
+            | "give"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -671,6 +785,38 @@ mod tests {
         assert!(
             start.elapsed() < Duration::from_millis(20),
             "Circuit breaker must bypass HTTP with near-zero latency"
+        );
+    }
+
+    #[tokio::test]
+    async fn unrelated_generic_query_does_not_leak_cross_session_memory() {
+        let td = tempfile::tempdir().unwrap();
+        let db = td.path().join("no_leak.db");
+        let store = MemoryStore::open(&db, "http://127.0.0.1:19999", false, false).unwrap();
+
+        store
+            .add_memory(
+                "The feature plan is now divided into 5 distinct, progressive phases (MVP through Enterprise), providing a clear roadmap for development.",
+                "discovery",
+                "C:\\Users\\Test\\Desktop",
+                "sess_old",
+                None,
+            )
+            .await
+            .unwrap();
+
+        let results = store
+            .query_memories(
+                "Research the latest developments in local LLMs and write a structured briefing with sources.",
+                Some("C:\\Users\\Test\\Desktop"),
+                3,
+                0.25,
+            )
+            .await
+            .unwrap();
+        assert!(
+            results.is_empty(),
+            "Unrelated Desktop memory must not leak on generic words like 'development', got: {results:?}"
         );
     }
 }

@@ -263,6 +263,89 @@ impl LocalLockPolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolGroup {
+    FileManagement,
+    BackgroundProcesses,
+    ApiAndDiff,
+    DocumentsAndOs,
+}
+
+impl ToolGroup {
+    pub const ALL: [ToolGroup; 4] = [
+        ToolGroup::FileManagement,
+        ToolGroup::BackgroundProcesses,
+        ToolGroup::ApiAndDiff,
+        ToolGroup::DocumentsAndOs,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FileManagement => "file_management",
+            Self::BackgroundProcesses => "background_processes",
+            Self::ApiAndDiff => "api_and_diff",
+            Self::DocumentsAndOs => "documents_and_os",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FileManagement => "File Management",
+            Self::BackgroundProcesses => "Background Processes",
+            Self::ApiAndDiff => "API & Diff",
+            Self::DocumentsAndOs => "Documents & OS",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::FileManagement => "move_file, copy_file, delete_file, make_dir — moving, renaming, duplicating, or deleting files/folders",
+            Self::BackgroundProcesses => "start_process, read_process_output, stop_process — running dev servers, watchers, or long-lived background tasks",
+            Self::ApiAndDiff => "http_request, diff_files — calling local/remote HTTP endpoints and comparing files with unified diffs",
+            Self::DocumentsAndOs => "read_document (PDF/DOCX/XLSX/CSV), download_file, clipboard_read, clipboard_write",
+        }
+    }
+
+    pub fn parse_lossy(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "file_management" | "file-management" | "files" | "file_ops" => {
+                Some(Self::FileManagement)
+            }
+            "background_processes" | "background-processes" | "processes" | "process" => {
+                Some(Self::BackgroundProcesses)
+            }
+            "api_and_diff" | "api-and-diff" | "api" | "http" | "diff" => Some(Self::ApiAndDiff),
+            "documents_and_os" | "documents-and-os" | "documents" | "docs" | "os" => {
+                Some(Self::DocumentsAndOs)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissingSkillSuggestion {
+    pub suggested_name: String,
+    pub reason: String,
+    #[serde(default)]
+    pub search_query: String,
+    #[serde(default)]
+    pub dismissed: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillActivationState {
+    Builtin,
+    RouterInjected,
+    RouterReady,
+    PinnedOn,
+    PinnedOff,
+    #[default]
+    Off,
+}
+
 /// Per-session configuration overrides persisted in `sessions.db` so multiple
 /// devices/sessions can work independently on different folders, models, and modes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -282,6 +365,24 @@ pub struct SessionOverrides {
     pub critic_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_router_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_skills: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub injected_skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_skills_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_skills_off: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_tool_groups: Vec<ToolGroup>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_tool_groups_on: Vec<ToolGroup>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_tool_groups_off: Vec<ToolGroup>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_skill_suggestions: Vec<MissingSkillSuggestion>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,6 +390,8 @@ pub struct SkillSummary {
     pub name: String,
     pub description: String,
     pub source: String,
+    #[serde(default)]
+    pub category: String,
     pub path: String,
     pub enabled: bool,
     pub has_scripts: bool,
@@ -708,6 +811,10 @@ pub enum AgentEvent {
         action_id: String,
         question: String,
     },
+    UserSteered {
+        message: String,
+        timestamp: String,
+    },
     UserNotification {
         title: String,
         message: String,
@@ -733,6 +840,15 @@ pub enum AgentEvent {
     SkillLoaded {
         name: String,
         source: String,
+    },
+    CapabilitiesRouted {
+        phase: String,
+        active_skills: Vec<String>,
+        injected_skills: Vec<String>,
+        active_tool_groups: Vec<ToolGroup>,
+        reasoning: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        missing_suggestions: Vec<MissingSkillSuggestion>,
     },
     Interrupted {
         message: String,

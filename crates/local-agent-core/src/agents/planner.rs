@@ -19,7 +19,7 @@ You are the PlannerAgent in a general-purpose multi-agent assistant (working alo
 You plan ANY complex task: long-form creative/non-fiction writing, web research reports, document analysis, personal/project planning, automation, or software tasks.
 
 Guidelines:
-- You have read-only discovery tools (list_dir, find_similar_files, search_in_files, stat_file, read_file, recall_memory, ask_user, and when enabled: web_search, load_skill, search_skills).
+- You have read-only discovery tools (list_dir, list_tree, find_similar_files, search_in_files, stat_file, read_file, read_scratchpad, read_history, recall_memory, ask_user, and when enabled: web_search, load_skill, search_skills).
 - Only call tools if critical workspace/web details are missing; otherwise output the JSON plan directly.
 - If the request is genuinely missing mandatory user choices, call ask_user BEFORE locking in the plan.
 - Break requests into 1–{max_subtasks} atomic, self-contained subtasks with explicit `depends_on` IDs (strictly acyclic DAG).
@@ -48,6 +48,9 @@ Workspace Snapshot:
 Completed Subtasks (DO NOT repeat these):
 {completed_summary}
 
+Existing Remaining Pending Subtasks (PRESERVE any non-superseded pending tasks unless the feedback explicitly cancels or replaces them!):
+{remaining_pending_summary}
+
 Failed / Blocked Subtask or Trigger:
 {trigger_context}
 
@@ -61,6 +64,7 @@ Scratchpad State:
 {scratchpad_context}
 
 Revise ONLY the remaining/next subtasks needed to achieve the updated goal safely.
+Keep valid later pending tasks (e.g., Docker/infrastructure, README updates, verification) in your revised plan unless explicitly dropped by the user.
 Use new sequential IDs starting at {next_id}, setting `depends_on` only to remaining IDs (or `[]` if ready immediately).
 Return ONLY a valid JSON object:
 {
@@ -299,6 +303,7 @@ impl PlannerAgent {
         workspace_snapshot: &str,
         scratchpad_context: &str,
         memory_context: &str,
+        injected_skills_block: &str,
         enable_discovery_tools: bool,
         web_enabled: bool,
         skills_enabled: bool,
@@ -336,6 +341,9 @@ impl PlannerAgent {
                 }
             ),
         ];
+        if !injected_skills_block.trim().is_empty() {
+            user_parts.push(injected_skills_block.trim().to_string());
+        }
         if !memory_context.trim().is_empty() {
             user_parts.push(format!("Recalled Long-Term Memory:\n{memory_context}"));
         }
@@ -433,6 +441,58 @@ impl PlannerAgent {
             if let Some(plan) = extract_json_plan(&full_text) {
                 return Some(plan);
             }
+
+            // If final turn produced non-JSON prose (common on small 1.7B models), do one fast JSON-repair retry.
+            if turn + 1 >= turns && !cancel.is_cancelled() {
+                messages.push(ChatMessage::assistant(full_text.trim()));
+                messages.push(ChatMessage::user(
+                    "Your previous output could not be parsed as a valid JSON plan. \
+                     Return ONLY a valid JSON object matching {\"complexity\":\"small|medium|large\",\"reasoning\":\"...\",\"subtasks\":[{\"id\":1,\"title\":\"...\",\"scope\":\"...\",\"depends_on\":[]}]} with no markdown prose.",
+                ));
+                let repair_budget = fit_messages_to_budget(
+                    &messages,
+                    context_window,
+                    None,
+                    0.65,
+                    0.48,
+                    4,
+                    500,
+                );
+                let repair_max = compute_safe_max_tokens(
+                    repair_budget.estimated_tokens,
+                    context_window,
+                    Some(1_500),
+                    256,
+                    512,
+                );
+                let repair_req = ChatRequest {
+                    messages: repair_budget.messages,
+                    tools: None,
+                    temperature: 0.0,
+                    enable_thinking: false,
+                    max_tokens: Some(repair_max),
+                };
+                let mut retry_text = String::new();
+                let mut retry_stream = provider.chat_stream(repair_req, cancel.clone());
+                while let Some(chunk) = retry_stream.next().await {
+                    if cancel.is_cancelled() {
+                        return None;
+                    }
+                    match chunk {
+                        ProviderChunk::Token { content } => retry_text.push_str(&content),
+                        ProviderChunk::Done { content, .. }
+                            if retry_text.is_empty() && !content.is_empty() =>
+                        {
+                            retry_text = content;
+                        }
+                        ProviderChunk::Error { .. } => return None,
+                        _ => {}
+                    }
+                }
+                if let Some(plan) = extract_json_plan(&retry_text) {
+                    return Some(plan);
+                }
+            }
         }
 
         None
@@ -445,11 +505,13 @@ impl PlannerAgent {
         user_request: &str,
         workspace_snapshot: &str,
         completed_subtasks: &[Subtask],
+        remaining_pending: &[Subtask],
         trigger_context: &str,
         feedback: &str,
         bus_log: &str,
         scratchpad_context: &str,
         next_id: usize,
+        context_window: usize,
         cancel: &CancellationToken,
     ) -> Option<PlanResult> {
         let completed_summary = if completed_subtasks.is_empty() {
@@ -461,11 +523,21 @@ impl PlannerAgent {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
+        let remaining_pending_summary = if remaining_pending.is_empty() {
+            "(none)".to_string()
+        } else {
+            remaining_pending
+                .iter()
+                .map(|st| format!("- [{}] {}: {}", st.id, st.title, st.scope.chars().take(180).collect::<String>()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
 
         let prompt = REPLAN_PROMPT
             .replace("{request}", user_request)
             .replace("{workspace_snapshot}", workspace_snapshot)
             .replace("{completed_summary}", &completed_summary)
+            .replace("{remaining_pending_summary}", &remaining_pending_summary)
             .replace("{trigger_context}", trigger_context)
             .replace("{feedback}", feedback)
             .replace(
@@ -482,22 +554,31 @@ impl PlannerAgent {
             )
             .replace("{next_id}", &next_id.to_string());
 
+        let mut messages = vec![
+            ChatMessage::system(
+                "You are PlannerAgent. Reply ONLY with the revised JSON plan.",
+            ),
+            ChatMessage::user(prompt),
+        ];
+        let budget = fit_messages_to_budget(&messages, context_window, None, 0.70, 0.55, 2, 500);
+        messages = budget.messages;
+        let max_tokens =
+            compute_safe_max_tokens(budget.estimated_tokens, context_window, Some(1_500), 256, 512);
+
         let req = ChatRequest {
-            messages: vec![
-                ChatMessage::system(
-                    "You are PlannerAgent. Reply ONLY with the revised JSON plan.",
-                ),
-                ChatMessage::user(prompt),
-            ],
+            messages: messages.clone(),
             tools: None,
             temperature: 0.2,
             enable_thinking: false,
-            max_tokens: Some(1_500),
+            max_tokens: Some(max_tokens),
         };
 
         let mut full_text = String::new();
         let mut stream = provider.chat_stream(req, cancel.clone());
         while let Some(chunk) = stream.next().await {
+            if cancel.is_cancelled() {
+                return None;
+            }
             match chunk {
                 ProviderChunk::Token { content } => full_text.push_str(&content),
                 ProviderChunk::Done { content, .. }
@@ -505,10 +586,57 @@ impl PlannerAgent {
                 {
                     full_text = content;
                 }
+                ProviderChunk::Error { .. } => return None,
                 _ => {}
             }
         }
-        extract_json_plan(&full_text)
+        if let Some(plan) = extract_json_plan(&full_text) {
+            return Some(plan);
+        }
+
+        // One fast JSON-repair retry for small models
+        if !cancel.is_cancelled() {
+            messages.push(ChatMessage::assistant(full_text.trim()));
+            messages.push(ChatMessage::user(format!(
+                "Your previous output could not be parsed as JSON. Reply ONLY with a valid JSON object \
+                 containing \"complexity\", \"reasoning\", and \"subtasks\" (sequential IDs starting at {next_id})."
+            )));
+            let repair_budget =
+                fit_messages_to_budget(&messages, context_window, None, 0.70, 0.55, 2, 500);
+            let repair_max = compute_safe_max_tokens(
+                repair_budget.estimated_tokens,
+                context_window,
+                Some(1_500),
+                256,
+                512,
+            );
+            let repair_req = ChatRequest {
+                messages: repair_budget.messages,
+                tools: None,
+                temperature: 0.0,
+                enable_thinking: false,
+                max_tokens: Some(repair_max),
+            };
+            let mut retry_text = String::new();
+            let mut retry_stream = provider.chat_stream(repair_req, cancel.clone());
+            while let Some(chunk) = retry_stream.next().await {
+                if cancel.is_cancelled() {
+                    return None;
+                }
+                match chunk {
+                    ProviderChunk::Token { content } => retry_text.push_str(&content),
+                    ProviderChunk::Done { content, .. }
+                        if retry_text.is_empty() && !content.is_empty() =>
+                    {
+                        retry_text = content;
+                    }
+                    ProviderChunk::Error { .. } => return None,
+                    _ => {}
+                }
+            }
+            return extract_json_plan(&retry_text);
+        }
+        None
     }
 }
 

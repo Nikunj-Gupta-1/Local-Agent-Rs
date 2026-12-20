@@ -338,6 +338,27 @@ export function SettingsModal({
       if (draft.agents.ollama_embeddings !== orig.agents.ollama_embeddings) {
         patch.ollama_embeddings = draft.agents.ollama_embeddings;
       }
+      if ((draft.agents.helper_provider ?? null) !== (orig.agents.helper_provider ?? null)) {
+        patch.helper_provider = draft.agents.helper_provider ?? null;
+      }
+      if ((draft.agents.helper_model ?? '') !== (orig.agents.helper_model ?? '')) {
+        patch.helper_model = draft.agents.helper_model?.trim()
+          ? draft.agents.helper_model.trim()
+          : null;
+      }
+      const skillsPatch: Record<string, unknown> = {};
+      if ((draft.skills.router_enabled ?? true) !== (orig.skills.router_enabled ?? true)) {
+        skillsPatch.router_enabled = draft.skills.router_enabled ?? true;
+      }
+      if (
+        (draft.skills.light_mode_builtin_only ?? true) !==
+        (orig.skills.light_mode_builtin_only ?? true)
+      ) {
+        skillsPatch.light_mode_builtin_only = draft.skills.light_mode_builtin_only ?? true;
+      }
+      if (Object.keys(skillsPatch).length > 0) {
+        patch.skills = skillsPatch;
+      }
       if (cmdTimeout !== orig.workspace.command_timeout_secs) {
         patch.command_timeout_secs = cmdTimeout;
       }
@@ -992,6 +1013,82 @@ export function SettingsModal({
               />
               <span>Use local Ollama embeddings for memory search (auto-fallback if offline)</span>
             </label>
+
+            <label className="flex items-center gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-slate-800 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={draft.skills.router_enabled ?? true}
+                onChange={(e) =>
+                  setDraft((p) => ({
+                    ...p,
+                    skills: { ...p.skills, router_enabled: e.target.checked },
+                  }))
+                }
+                className="rounded"
+              />
+              <span>Deep Mode Capability Router (auto-select skills &amp; tool groups)</span>
+            </label>
+
+            <label className="flex items-center gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-slate-800 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={draft.skills.light_mode_builtin_only ?? true}
+                onChange={(e) =>
+                  setDraft((p) => ({
+                    ...p,
+                    skills: { ...p.skills, light_mode_builtin_only: e.target.checked },
+                  }))
+                }
+                className="rounded"
+              />
+              <span>Light Mode uses built-in skills only by default</span>
+            </label>
+
+            <div className="sm:col-span-2 rounded-xl border border-indigo-500/20 bg-indigo-500/5 p-3 space-y-2">
+              <div className="font-medium text-slate-700 dark:text-slate-200">
+                Optional Helper Model (Capability Router &amp; Rolling Summary Compactor)
+              </div>
+              <p className="text-[11px] text-slate-500">
+                Defaults to your active session model (100% local). Optionally assign a faster
+                local or cloud model (e.g. Gemini Flash Lite) to speed up Deep Mode routing and
+                memory compaction.
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <select
+                  value={draft.agents.helper_provider ?? ''}
+                  onChange={(e) =>
+                    setDraft((p) => ({
+                      ...p,
+                      agents: {
+                        ...p.agents,
+                        helper_provider: (e.target.value || null) as ProviderKind | null,
+                      },
+                    }))
+                  }
+                  className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700"
+                >
+                  <option value="">Same as active session model (default)</option>
+                  {ALL_PROVIDERS.map((k) => (
+                    <option key={k} value={k}>
+                      {PROVIDER_META[k].label}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  disabled={!draft.agents.helper_provider}
+                  value={draft.agents.helper_model ?? ''}
+                  onChange={(e) =>
+                    setDraft((p) => ({
+                      ...p,
+                      agents: { ...p.agents, helper_model: e.target.value },
+                    }))
+                  }
+                  placeholder="Optional model override (blank = provider default)"
+                  className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono disabled:opacity-50"
+                />
+              </div>
+            </div>
           </div>
         )}
 

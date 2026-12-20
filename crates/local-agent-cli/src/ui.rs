@@ -429,10 +429,32 @@ impl StreamRenderer {
                     pal.bold(name)
                 );
             }
+            AgentEvent::CapabilitiesRouted {
+                phase,
+                active_skills,
+                injected_skills,
+                active_tool_groups,
+                reasoning,
+                ..
+            } => {
+                self.close_open_streams();
+                let groups: Vec<&str> = active_tool_groups.iter().map(|g| g.as_str()).collect();
+                println!(
+                    "  {} ({phase}) skills={} injected={} tools={} — {reasoning}",
+                    pal.cyan("[router]"),
+                    active_skills.join(","),
+                    injected_skills.join(","),
+                    groups.join(",")
+                );
+            }
             AgentEvent::ToolApprovalRequired { .. }
             | AgentEvent::PlanApprovalRequired { .. }
             | AgentEvent::AskUser { .. } => {
                 self.close_open_streams();
+            }
+            AgentEvent::UserSteered { message, .. } => {
+                self.close_open_streams();
+                println!("  {} {message}", pal.cyan("[steer]"));
             }
             AgentEvent::UserNotification { title, message } => {
                 self.close_open_streams();

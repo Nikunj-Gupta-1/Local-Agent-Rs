@@ -15,7 +15,9 @@ import type {
   SessionRecord,
   SessionSummary,
   SkillDetail,
+  SkillsListPayload,
   SkillSummary,
+  ToolGroup,
   TreeNode,
   WebSearchBackend,
 } from './types';
@@ -202,13 +204,8 @@ export const api = {
     });
   },
 
-  // ── Skills Management ──
-  listSkills(sessionId?: string): Promise<{
-    ok: boolean;
-    enabled: boolean;
-    skills_dir: string;
-    skills: SkillSummary[];
-  }> {
+  // ── Skills & Capability Router Management ──
+  listSkills(sessionId?: string): Promise<SkillsListPayload> {
     const q = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
     return apiJson(`/v1/skills${q}`);
   },
@@ -221,13 +218,13 @@ export const api = {
   importSkill(
     source: string,
     sessionId?: string
-  ): Promise<{
-    ok: boolean;
-    imported_count: number;
-    imported: SkillSummary[];
-    auto_disabled_count: number;
-    skills: SkillSummary[];
-  }> {
+  ): Promise<
+    SkillsListPayload & {
+      imported_count: number;
+      imported: SkillSummary[];
+      auto_disabled_count: number;
+    }
+  > {
     const q = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
     return apiJson(`/v1/skills/import${q}`, {
       method: 'POST',
@@ -239,7 +236,7 @@ export const api = {
     name: string,
     enabled: boolean,
     sessionId?: string
-  ): Promise<{ ok: boolean; skills: SkillSummary[] }> {
+  ): Promise<SkillsListPayload> {
     const q = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
     return apiJson(`/v1/skills/${encodeURIComponent(name)}${q}`, {
       method: 'PATCH',
@@ -247,14 +244,52 @@ export const api = {
     });
   },
 
-  deleteSkill(
-    name: string,
-    sessionId?: string
-  ): Promise<{ ok: boolean; skills: SkillSummary[] }> {
+  deleteSkill(name: string, sessionId?: string): Promise<SkillsListPayload> {
     const q = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : '';
     return apiJson(`/v1/skills/${encodeURIComponent(name)}${q}`, {
       method: 'DELETE',
     });
+  },
+
+  pinSessionSkill(
+    sessionId: string,
+    name: string,
+    mode: 'on' | 'off' | 'auto'
+  ): Promise<SkillsListPayload> {
+    return apiJson(`/v1/sessions/${encodeURIComponent(sessionId)}/skills/pin`, {
+      method: 'POST',
+      body: JSON.stringify({ name, mode }),
+    });
+  },
+
+  resetSessionSkills(sessionId: string): Promise<SkillsListPayload> {
+    return apiJson(`/v1/sessions/${encodeURIComponent(sessionId)}/skills/reset`, {
+      method: 'POST',
+    });
+  },
+
+  pinSessionToolGroup(
+    sessionId: string,
+    group: ToolGroup,
+    mode: 'on' | 'off' | 'auto'
+  ): Promise<SkillsListPayload> {
+    return apiJson(`/v1/sessions/${encodeURIComponent(sessionId)}/tools/groups`, {
+      method: 'POST',
+      body: JSON.stringify({ group, mode }),
+    });
+  },
+
+  dismissSkillSuggestion(
+    sessionId: string,
+    suggestedName: string
+  ): Promise<SkillsListPayload> {
+    return apiJson(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/skills/dismiss-suggestion`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ suggested_name: suggestedName }),
+      }
+    );
   },
 
   // ── Multi-Device Presence & Local Lock ──

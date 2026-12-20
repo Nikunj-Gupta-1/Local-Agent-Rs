@@ -1,6 +1,7 @@
 use crate::config::SkillsConfig;
-use crate::types::{SkillDetail, SkillSummary};
+use crate::types::{AssistantMode, SessionOverrides, SkillActivationState, SkillDetail, SkillSummary};
 use flate2::read::GzDecoder;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
@@ -14,6 +15,10 @@ const MAX_EXTRACTED_BYTES: usize = 50 * 1024 * 1024;
 const MAX_EXTRACTED_FILES: usize = 1_500;
 
 pub const BUILTIN_STARTER_SKILLS: &[(&str, &str)] = &[
+    (
+        "windows-terminal",
+        include_str!("../../../skills/windows-terminal/SKILL.md"),
+    ),
     (
         "long-form-writer",
         include_str!("../../../skills/long-form-writer/SKILL.md"),
@@ -31,6 +36,173 @@ pub const BUILTIN_STARTER_SKILLS: &[(&str, &str)] = &[
         include_str!("../../../skills/skill-creator/SKILL.md"),
     ),
 ];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CuratedSkillPack {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub source: &'static str,
+    pub description: &'static str,
+}
+
+pub const CURATED_SKILL_PACKS: &[CuratedSkillPack] = &[
+    CuratedSkillPack {
+        id: "anthropic-official",
+        label: "Anthropic Official Skills",
+        source: "anthropics/skills",
+        description: "PDF, DOCX, XLSX, PPTX, MCP Builder, Frontend Design, Webapp Testing & more",
+    },
+    CuratedSkillPack {
+        id: "obra-superpowers",
+        label: "Obra Superpowers",
+        source: "obra/superpowers",
+        description: "TDD, Systematic Debugging, Verification, Code Review, Plans & Brainstorming",
+    },
+    CuratedSkillPack {
+        id: "roblox-skills",
+        label: "Roblox & Luau Dev",
+        source: "AshExplained/roblox-skills",
+        description: "Luau architecture, DataStore, RemoteEvents security, Roblox Studio & live ops",
+    },
+    CuratedSkillPack {
+        id: "gamedev-awesome",
+        label: "Game Dev (Godot/Unity/Unreal/Phaser)",
+        source: "gamedev-skills/awesome-gamedev-agent-skills",
+        description: "Game engine playbooks for Godot, Unity, Unreal Engine, and Phaser",
+    },
+    CuratedSkillPack {
+        id: "addyosmani-engineering",
+        label: "Addy Osmani Engineering Skills",
+        source: "addyosmani/agent-skills",
+        description: "Production software engineering lifecycle: Define, Plan, Build, Verify, Review, Ship",
+    },
+];
+
+pub fn infer_skill_category(name: &str, description: &str, source: &str) -> String {
+    if source == "builtin" {
+        return "Built-in".to_string();
+    }
+    let hay = format!("{} {}", name.to_ascii_lowercase(), description.to_ascii_lowercase());
+    if hay.contains("roblox")
+        || hay.contains("luau")
+        || hay.contains("godot")
+        || hay.contains("unity")
+        || hay.contains("unreal")
+        || hay.contains("phaser")
+        || hay.contains("blender")
+        || hay.contains("three.js")
+        || hay.contains("gamedev")
+        || hay.contains("game dev")
+    {
+        return "Roblox & GameDev".to_string();
+    }
+    if hay.contains("python")
+        || hay.contains("java")
+        || hay.contains("rust")
+        || hay.contains("golang")
+        || hay.contains(" go ")
+        || hay.contains("c++")
+        || hay.contains("cpp")
+        || hay.contains("csharp")
+        || hay.contains("c#")
+        || hay.contains("typescript")
+        || hay.contains("javascript")
+        || hay.contains("sql")
+    {
+        if hay.contains("react")
+            || hay.contains("next")
+            || hay.contains("nest")
+            || hay.contains("fastapi")
+            || hay.contains("django")
+            || hay.contains("spring")
+            || hay.contains("tailwind")
+            || hay.contains("flutter")
+            || hay.contains("android")
+            || hay.contains("frontend")
+            || hay.contains("webapp")
+            || hay.contains("playwright")
+        {
+            return "Web & Frameworks".to_string();
+        }
+        if hay.contains("pandas")
+            || hay.contains("numpy")
+            || hay.contains("pytorch")
+            || hay.contains("scikit")
+            || hay.contains("duckdb")
+            || hay.contains("ollama")
+            || hay.contains("huggingface")
+            || hay.contains("gguf")
+            || hay.contains("machine learning")
+        {
+            return "Data & AI".to_string();
+        }
+        return "Core Languages".to_string();
+    }
+    if hay.contains("react")
+        || hay.contains("next.js")
+        || hay.contains("tailwind")
+        || hay.contains("nestjs")
+        || hay.contains("fastapi")
+        || hay.contains("spring")
+        || hay.contains("flutter")
+        || hay.contains("android")
+        || hay.contains("frontend")
+        || hay.contains("playwright")
+        || hay.contains("web-artifacts")
+    {
+        return "Web & Frameworks".to_string();
+    }
+    if hay.contains("pandas")
+        || hay.contains("pytorch")
+        || hay.contains("ollama")
+        || hay.contains("llama.cpp")
+        || hay.contains("huggingface")
+        || hay.contains("duckdb")
+        || hay.contains("claude-api")
+        || hay.contains("mcp")
+    {
+        return "Data & AI".to_string();
+    }
+    if hay.contains("powershell")
+        || hay.contains("windows")
+        || hay.contains("docker")
+        || hay.contains("wsl")
+        || hay.contains("ffmpeg")
+        || hay.contains("imagemagick")
+        || hay.contains("yt-dlp")
+        || hay.contains("pandoc")
+        || hay.contains("git")
+        || hay.contains("github cli")
+        || hay.contains("terminal")
+        || hay.contains("bash")
+        || hay.contains("latex")
+        || hay.contains("typst")
+    {
+        return "Windows & CLI".to_string();
+    }
+    if hay.contains("pdf")
+        || hay.contains("docx")
+        || hay.contains("xlsx")
+        || hay.contains("pptx")
+        || hay.contains("spreadsheet")
+        || hay.contains("document")
+    {
+        return "Documents".to_string();
+    }
+    if hay.contains("debug")
+        || hay.contains("test")
+        || hay.contains("review")
+        || hay.contains("refactor")
+        || hay.contains("security")
+        || hay.contains("architecture")
+        || hay.contains("plan")
+        || hay.contains("verification")
+        || hay.contains("superpower")
+    {
+        return "Engineering".to_string();
+    }
+    "Creative & General".to_string()
+}
 
 #[derive(Debug, Clone)]
 pub struct LoadedSkill {
@@ -276,10 +448,12 @@ impl SkillRegistry {
                 default_source.to_string()
             };
             let enabled = !disabled.contains(&name);
+            let category = infer_skill_category(&name, &description, &source);
             let summary = SkillSummary {
                 name: name.clone(),
                 description,
                 source,
+                category,
                 path: md_path.to_string_lossy().to_string(),
                 enabled,
                 has_scripts: !scripts.is_empty(),
@@ -319,6 +493,226 @@ impl SkillRegistry {
             .filter(|s| s.summary.enabled)
             .map(|s| s.dir.clone())
             .collect()
+    }
+
+    /// Return ALL installed skill root directories (so Router-activated skills can always read references/scripts).
+    pub fn all_skill_dirs(&self) -> Vec<PathBuf> {
+        self.skills.values().map(|s| s.dir.clone()).collect()
+    }
+
+    /// Resolve the directory of a specific installed skill by name.
+    pub fn skill_dir_for(&self, name: &str) -> Option<PathBuf> {
+        let key = sanitize_skill_name(name);
+        self.skills.get(&key).map(|s| s.dir.clone())
+    }
+
+    /// Compute the effective per-session activation state for any installed skill.
+    pub fn activation_state_for(
+        &self,
+        name: &str,
+        mode: AssistantMode,
+        cfg: &SkillsConfig,
+        overrides: &SessionOverrides,
+    ) -> SkillActivationState {
+        let key = sanitize_skill_name(name);
+        let Some(skill) = self.skills.get(&key) else {
+            return SkillActivationState::Off;
+        };
+        if overrides.pinned_skills_off.contains(&key) {
+            return SkillActivationState::PinnedOff;
+        }
+        if overrides.pinned_skills_on.contains(&key) {
+            return SkillActivationState::PinnedOn;
+        }
+        if !skill.summary.enabled {
+            return SkillActivationState::Off;
+        }
+        if mode == AssistantMode::Light {
+            if cfg.light_mode_builtin_only {
+                if skill.summary.source == "builtin" {
+                    SkillActivationState::Builtin
+                } else {
+                    SkillActivationState::Off
+                }
+            } else if skill.summary.source == "builtin" {
+                SkillActivationState::Builtin
+            } else {
+                SkillActivationState::RouterReady
+            }
+        } else {
+            // Deep Mode: respect Router's active_skills if it has routed; otherwise default to built-ins + enabled
+            let router_on = overrides.skill_router_enabled.unwrap_or(cfg.router_enabled);
+            if router_on {
+                if let Some(ref routed) = overrides.active_skills {
+                    if overrides.injected_skills.contains(&key) {
+                        SkillActivationState::RouterInjected
+                    } else if routed.contains(&key) {
+                        SkillActivationState::RouterReady
+                    } else {
+                        SkillActivationState::Off
+                    }
+                } else if skill.summary.source == "builtin" {
+                    SkillActivationState::Builtin
+                } else {
+                    SkillActivationState::Off
+                }
+            } else if skill.summary.source == "builtin" {
+                SkillActivationState::Builtin
+            } else {
+                SkillActivationState::RouterReady
+            }
+        }
+    }
+
+    /// Return the effective active skill names for a session/mode.
+    pub fn effective_active_skills(
+        &self,
+        mode: AssistantMode,
+        cfg: &SkillsConfig,
+        overrides: &SessionOverrides,
+    ) -> Vec<String> {
+        if !cfg.enabled {
+            return Vec::new();
+        }
+        self.skills
+            .keys()
+            .filter(|name| {
+                !matches!(
+                    self.activation_state_for(name, mode, cfg, overrides),
+                    SkillActivationState::Off | SkillActivationState::PinnedOff
+                )
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Compact 1-line catalog of ALL installed skills for the Deep Mode Capability Router (no pre-filtering).
+    pub fn build_router_catalog(&self, overrides: &SessionOverrides) -> String {
+        let mut lines = Vec::with_capacity(self.skills.len());
+        for s in self.skills.values() {
+            let status = if overrides.pinned_skills_on.contains(&s.summary.name) {
+                "PINNED_ON"
+            } else if overrides.pinned_skills_off.contains(&s.summary.name) {
+                "PINNED_OFF"
+            } else if !s.summary.enabled {
+                "GLOBALLY_OFF"
+            } else if overrides
+                .active_skills
+                .as_ref()
+                .map(|a| a.contains(&s.summary.name))
+                .unwrap_or(s.summary.source == "builtin")
+            {
+                "ON"
+            } else {
+                "OFF"
+            };
+            let desc: String = s
+                .summary
+                .description
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(120)
+                .collect();
+            let extra = if s.summary.has_scripts { " [has scripts]" } else { "" };
+            lines.push(format!("- {} [{}]: {desc}{extra}", s.summary.name, status));
+        }
+        lines.join("\n")
+    }
+
+    /// Auto-inject full bodies of top 1-2 Router-selected skills (with `skill_dir`, `scripts`, and `references` headers)
+    /// capped at `cfg.max_injected_chars` (~12,000 chars / ~3k tokens).
+    pub fn build_injected_skills_block(
+        &self,
+        injected_names: &[String],
+        cfg: &SkillsConfig,
+    ) -> String {
+        if !cfg.enabled || injected_names.is_empty() {
+            return String::new();
+        }
+        let budget = cfg.max_injected_chars.max(2_000);
+        let mut used = 0usize;
+        let mut sections = Vec::new();
+        for name in injected_names.iter().take(cfg.max_injected_skills.clamp(1, 3)) {
+            let key = sanitize_skill_name(name);
+            let Some(skill) = self.skills.get(&key) else {
+                continue;
+            };
+            let mut header = format!(
+                "### Skill: `{}`\n- skill_dir: `{}`\n",
+                skill.summary.name,
+                skill.dir.to_string_lossy()
+            );
+            if !skill.scripts.is_empty() {
+                header.push_str(&format!(
+                    "- bundled scripts (run via `run_skill_script(skill_name=\"{}\", script=\"...\", args=[...])`): {}\n",
+                    skill.summary.name,
+                    skill.scripts.iter().take(12).cloned().collect::<Vec<_>>().join(", ")
+                ));
+            }
+            if !skill.references.is_empty() {
+                header.push_str(&format!(
+                    "- references (read via `read_file` using full path `<skill_dir>/<ref>`): {}\n",
+                    skill.references.iter().take(12).cloned().collect::<Vec<_>>().join(", ")
+                ));
+            }
+            let remaining = budget.saturating_sub(used + header.len() + 64);
+            if remaining < 400 {
+                break;
+            }
+            let body_clip: String = skill.body.chars().take(remaining).collect();
+            let block = format!("{header}\n{body_clip}");
+            used += block.len();
+            sections.push(block);
+        }
+        if sections.is_empty() {
+            return String::new();
+        }
+        format!(
+            "\n## Active Specialized Skills (Auto-Loaded by Capability Router)\n\
+             Follow these loaded playbooks directly:\n\n{}",
+            sections.join("\n\n---\n\n")
+        )
+    }
+
+    /// Stage 1 Progressive Disclosure: compact catalog for the session's active (non-injected) skills.
+    pub fn build_session_catalog(
+        &self,
+        mode: AssistantMode,
+        cfg: &SkillsConfig,
+        overrides: &SessionOverrides,
+    ) -> String {
+        if !cfg.enabled {
+            return String::new();
+        }
+        let active_names = self.effective_active_skills(mode, cfg, overrides);
+        let injected_set: HashSet<&str> = overrides.injected_skills.iter().map(String::as_str).collect();
+        let ready: Vec<&LoadedSkill> = active_names
+            .iter()
+            .filter(|n| !injected_set.contains(n.as_str()))
+            .filter_map(|n| self.skills.get(n))
+            .collect();
+        if ready.is_empty() {
+            return String::new();
+        }
+        let cap = cfg.max_catalog_entries.max(1);
+        let mut lines = vec![
+            String::new(),
+            "## Available Local Skills (Progressive Disclosure)".to_string(),
+            "Call `load_skill(name)` when a task matches one of these skills to load its full playbook (and use `run_skill_script` for bundled scripts):".to_string(),
+        ];
+        for s in ready.iter().take(cap) {
+            let desc: String = s.summary.description.chars().take(160).collect();
+            lines.push(format!("- `{}`: {desc}", s.summary.name));
+        }
+        if ready.len() > cap {
+            lines.push(format!(
+                "- _(... and {} more active skills — call `search_skills(query)` to find them.)_",
+                ready.len() - cap
+            ));
+        }
+        lines.join("\n")
     }
 
     /// Stage 1 Progressive Disclosure: compact static catalog (`name: description`) for KV-cached prompt.
@@ -372,19 +766,26 @@ impl SkillRegistry {
                 "error": format!("Skill '{}' is currently disabled. Enable it in Skills Manager to use it.", skill.summary.name),
             });
         }
+        let ref_abs: Vec<String> = skill
+            .references
+            .iter()
+            .map(|r| skill.dir.join(r).to_string_lossy().to_string())
+            .collect();
         json!({
             "ok": true,
             "name": skill.summary.name,
             "source": skill.summary.source,
+            "category": skill.summary.category,
             "skill_dir": skill.dir.to_string_lossy(),
             "description": skill.summary.description,
             "instructions": skill.body,
             "references": skill.references,
+            "reference_paths": ref_abs,
             "scripts": skill.scripts,
             "note": if skill.scripts.is_empty() {
                 "Follow the instructions above."
             } else {
-                "Note: running any bundled script via run_command requires user approval in Safe/Strict mode."
+                "To run any bundled script above, call `run_skill_script(skill_name, script, args)` — it automatically resolves the script's absolute path and runtime (.py/.js/.ps1/.sh) in your workspace cwd."
             }
         })
     }
@@ -593,10 +994,12 @@ pub fn import_skills_from_dir(
         }
         let refs = list_subdir_rel_files(&dest, "references");
         let scripts = list_subdir_rel_files(&dest, "scripts");
+        let category = infer_skill_category(&name, &description, "global");
         imported.push(SkillSummary {
             name,
             description,
             source: "global".to_string(),
+            category,
             path: dest.join("SKILL.md").to_string_lossy().to_string(),
             enabled: true,
             has_scripts: !scripts.is_empty(),
@@ -809,7 +1212,8 @@ mod tests {
 
         let cfg = SkillsConfig::default();
         let reg = SkillRegistry::discover(&skills_dir, None, &cfg);
-        assert_eq!(reg.list_summaries().len(), 4);
+        assert_eq!(reg.list_summaries().len(), 5);
+        assert!(reg.build_static_catalog(&cfg).contains("windows-terminal"));
         assert!(reg.build_static_catalog(&cfg).contains("long-form-writer"));
         let loaded = reg.load_skill_tool("long-form-writer");
         assert_eq!(loaded["ok"], true);
@@ -831,7 +1235,7 @@ mod tests {
         assert!(imported[0].has_references);
 
         let reg2 = SkillRegistry::discover(&skills_dir, None, &cfg);
-        assert_eq!(reg2.list_summaries().len(), 5);
+        assert_eq!(reg2.list_summaries().len(), 6);
         assert_eq!(reg2.search_skills_tool("alpha")["count"], 1);
     }
 }

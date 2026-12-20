@@ -17,10 +17,60 @@ pub fn check_blocked<'a>(cmd: &str, blocked: &'a [String]) -> Option<&'a str> {
     None
 }
 
+/// Convert a Windows path like `C:\Users\NIKUN\Desktop` into `/mnt/c/Users/NIKUN/Desktop` for WSL2.
+pub fn windows_to_wsl_path(path: &Path) -> String {
+    let clean = strip_windows_verbatim(path.to_path_buf());
+    let raw = clean.to_string_lossy().replace('\\', "/");
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        let rest = raw[2..].trim_start_matches('/');
+        if rest.is_empty() {
+            format!("/mnt/{drive}")
+        } else {
+            format!("/mnt/{drive}/{rest}")
+        }
+    } else {
+        raw
+    }
+}
+
 #[cfg(windows)]
-fn spawn_shell_command(cmd: &str, cwd: &Path) -> std::io::Result<tokio::process::Child> {
+pub(crate) fn spawn_shell_command_with_kind(
+    cmd: &str,
+    cwd: &Path,
+    shell_kind: Option<&str>,
+) -> std::io::Result<tokio::process::Child> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let clean_cwd = strip_windows_verbatim(cwd.to_path_buf());
+    let kind = shell_kind
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "powershell".to_string());
+
+    if kind == "cmd" || kind == "cmd.exe" {
+        let mut c = Command::new("cmd.exe");
+        c.args(["/C", cmd])
+            .current_dir(&clean_cwd)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .kill_on_drop(true);
+        return c.spawn();
+    }
+
+    if kind == "wsl" || kind == "bash" {
+        let wsl_cwd = windows_to_wsl_path(&clean_cwd);
+        let escaped_cwd = wsl_cwd.replace('\'', "'\\''");
+        let full = format!("cd '{escaped_cwd}' && {cmd}");
+        let mut w = Command::new("wsl.exe");
+        w.args(["-d", "Ubuntu", "--", "bash", "-lc", &full])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .kill_on_drop(true);
+        return w.spawn();
+    }
+
     let ps_script = format!(
         "try {{ [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) }} catch {{}}\n\
          $OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n\
@@ -61,11 +111,16 @@ fn spawn_shell_command(cmd: &str, cwd: &Path) -> std::io::Result<tokio::process:
 }
 
 #[cfg(not(windows))]
-fn spawn_shell_command(cmd: &str, cwd: &Path) -> std::io::Result<tokio::process::Child> {
-    let shell = if Path::new("/bin/zsh").exists() {
-        "/bin/zsh"
-    } else {
-        "/bin/sh"
+pub(crate) fn spawn_shell_command_with_kind(
+    cmd: &str,
+    cwd: &Path,
+    shell_kind: Option<&str>,
+) -> std::io::Result<tokio::process::Child> {
+    let shell = match shell_kind.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("bash") => "/bin/bash",
+        Some("sh") => "/bin/sh",
+        _ if Path::new("/bin/zsh").exists() => "/bin/zsh",
+        _ => "/bin/sh",
     };
 
     let mut command = Command::new(shell);
@@ -80,7 +135,7 @@ fn spawn_shell_command(cmd: &str, cwd: &Path) -> std::io::Result<tokio::process:
     command.spawn()
 }
 
-fn kill_process_tree(pid: Option<u32>) {
+pub(crate) fn kill_process_tree(pid: Option<u32>) {
     let Some(pid) = pid else {
         return;
     };
@@ -145,6 +200,20 @@ pub async fn run_command(
     max_output_chars: usize,
     cancel: CancellationToken,
 ) -> Value {
+    run_command_with_shell(cmd, cwd, None, blocked, timeout_secs, max_output_chars, cancel).await
+}
+
+/// Execute a shell command safely in `cwd` with optional shell selector (`powershell`, `cmd`, `wsl`),
+/// blocked-pattern checks, process-tree cleanup on timeout/cancel, and capped stdout/stderr.
+pub async fn run_command_with_shell(
+    cmd: &str,
+    cwd: &Path,
+    shell_kind: Option<&str>,
+    blocked: &[String],
+    timeout_secs: u64,
+    max_output_chars: usize,
+    cancel: CancellationToken,
+) -> Value {
     if let Some(hit) = check_blocked(cmd, blocked) {
         return json!({
             "ok": false,
@@ -156,7 +225,7 @@ pub async fn run_command(
 
     let start = Instant::now();
     let clean_cwd = strip_windows_verbatim(cwd.to_path_buf());
-    let mut child = match spawn_shell_command(cmd, &clean_cwd) {
+    let mut child = match spawn_shell_command_with_kind(cmd, &clean_cwd, shell_kind) {
         Ok(c) => c,
         Err(err) => {
             return json!({

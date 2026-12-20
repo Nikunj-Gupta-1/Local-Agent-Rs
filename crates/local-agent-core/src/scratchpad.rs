@@ -116,7 +116,16 @@ impl ScratchpadManager {
         self.rolling_summary = snap.rolling_summary;
         self.continuity_ledger = snap.continuity_ledger;
         self.pinned_facts = snap.pinned_facts;
-        self.plan = snap.plan;
+        self.plan = snap
+            .plan
+            .into_iter()
+            .map(|mut st| {
+                if st.status == SubtaskStatus::Running {
+                    st.status = SubtaskStatus::Pending;
+                }
+                st
+            })
+            .collect();
         self.files = snap.files.into_iter().collect();
         self.discoveries = snap.discoveries;
         self.notes = snap.notes;
@@ -245,6 +254,21 @@ impl ScratchpadManager {
             }
         }
         self.write();
+    }
+
+    /// Reset any interrupted `Running` subtasks back to `Pending` for clean resume.
+    pub fn reset_running_subtasks(&mut self) -> bool {
+        let mut changed = false;
+        for st in &mut self.plan {
+            if st.status == SubtaskStatus::Running {
+                st.status = SubtaskStatus::Pending;
+                changed = true;
+            }
+        }
+        if changed {
+            self.write();
+        }
+        changed
     }
 
     pub fn replace_remaining_plan(&mut self, completed_ids: &HashSet<usize>, new_subtasks: &[Subtask]) {

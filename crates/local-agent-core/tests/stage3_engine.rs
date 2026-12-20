@@ -620,3 +620,284 @@ async fn v15_light_mode_optional_critic_retries_until_done() {
     assert_eq!(verdicts, vec![(0, 1, false), (0, 2, true)]);
     assert!(tokens.contains("Complete answer with summary table."));
 }
+
+#[tokio::test]
+async fn v162_critic_sees_full_5000_char_briefing_with_sources_at_end() {
+    struct LongBriefingMock;
+
+    #[async_trait]
+    impl LlmProvider for LongBriefingMock {
+        fn id(&self) -> ProviderKind { ProviderKind::Magnitude }
+        fn label(&self) -> &'static str { "MockLongBriefing" }
+        fn model(&self) -> &str { "mock-long" }
+        fn context_window(&self) -> usize { 65_536 }
+        fn endpoint_url(&self) -> Option<&str> { None }
+        async fn test_connection(&self, _: CancellationToken) -> ConnectionTestResult {
+            ConnectionTestResult { ok: true, message: "ok".into(), models: vec![], normalized_url: None }
+        }
+        fn chat_stream(&self, req: ChatRequest, _: CancellationToken) -> ProviderStream<'_> {
+            let sys_txt = req.messages.first().map(|m| m.content.clone()).unwrap_or_default();
+            let user_txt = req.messages.last().map(|m| m.content.clone()).unwrap_or_default();
+            if sys_txt.contains("CriticAgent") {
+                // Critic MUST receive the Sources URLs at the end of a 5,000+ char briefing!
+                let saw_sources = user_txt.contains("https://simonwillison.net/2026/llms/")
+                    && user_txt.contains("https://llmgateway.io/timeline");
+                let verdict = json!({
+                    "satisfied": saw_sources,
+                    "reason": if saw_sources { "Full briefing and all end-of-document sources verified." } else { "Sources truncated!" },
+                    "next_action": if saw_sources { "" } else { "Add sources" },
+                    "needs_replan": false
+                }).to_string();
+                return Box::pin(stream! {
+                    yield ProviderChunk::Token { content: verdict.clone() };
+                    yield ProviderChunk::Done {
+                        content: verdict, thinking: String::new(), tool_calls: vec![],
+                        finish_reason: Some("stop".into()), ttft_ms: Some(1), tok_per_sec: Some(100.0), output_tokens_est: 20,
+                    };
+                });
+            }
+            let filler = "Local LLMs in 2026 achieved major advances in quantization, MoE routing, and tool calling. ".repeat(55);
+            let reply = format!(
+                "## Briefing: Local LLMs 2026\n\n{filler}\n\n## Sources\n1. https://simonwillison.net/2026/llms/\n2. https://llmgateway.io/timeline"
+            );
+            assert!(reply.len() > 4_800);
+            Box::pin(stream! {
+                yield ProviderChunk::Token { content: reply.clone() };
+                yield ProviderChunk::Done {
+                    content: reply, thinking: String::new(), tool_calls: vec![],
+                    finish_reason: Some("stop".into()), ttft_ms: Some(1), tok_per_sec: Some(100.0), output_tokens_est: 400,
+                };
+            })
+        }
+    }
+
+    let td = tempfile::tempdir().unwrap();
+    let engine = test_engine(&td);
+    let mut cfg = engine.config_snapshot();
+    cfg.assistant_mode = AssistantMode::Light;
+    cfg.agents.critic_enabled = true;
+    cfg.agents.auto_summarize_turns = false;
+    engine.update_config(cfg);
+    engine.set_provider_override(Some(Arc::new(LongBriefingMock)));
+
+    let (_, mut rx) = engine.start_run("Research local LLMs and write a structured briefing with sources.", None);
+    let mut verdicts = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        if let AgentEvent::SubtaskEvaluated { attempt, satisfied, .. } = ev {
+            verdicts.push((attempt, satisfied));
+        }
+    }
+    assert_eq!(verdicts, vec![(1, true)], "Critic must see the full 5k-char briefing and pass Attempt #1");
+}
+
+#[tokio::test]
+async fn v162_multiturn_briefing_with_rejected_write_preserves_deliverable_for_critic_and_history() {
+    struct RejectWriteMock {
+        exec_turns: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LlmProvider for RejectWriteMock {
+        fn id(&self) -> ProviderKind { ProviderKind::Magnitude }
+        fn label(&self) -> &'static str { "MockRejectWrite" }
+        fn model(&self) -> &str { "mock-reject-write" }
+        fn context_window(&self) -> usize { 65_536 }
+        fn endpoint_url(&self) -> Option<&str> { None }
+        async fn test_connection(&self, _: CancellationToken) -> ConnectionTestResult {
+            ConnectionTestResult { ok: true, message: "ok".into(), models: vec![], normalized_url: None }
+        }
+        fn chat_stream(&self, req: ChatRequest, _: CancellationToken) -> ProviderStream<'_> {
+            let sys_txt = req.messages.first().map(|m| m.content.clone()).unwrap_or_default();
+            let user_txt = req.messages.last().map(|m| m.content.clone()).unwrap_or_default();
+            if sys_txt.contains("CriticAgent") {
+                let saw_turn1_briefing = user_txt.contains("UNIQUE_BRIEFING_MARKER_2026")
+                    && user_txt.contains("https://example.org/local-llms");
+                let saw_user_rejection = user_txt.contains("no need to save as document");
+                let ok = saw_turn1_briefing && saw_user_rejection;
+                let verdict = json!({
+                    "satisfied": ok,
+                    "reason": if ok { "Briefing delivered in Turn 1 and user override respected." } else { "Missing Turn 1 briefing or rejection context!" },
+                    "next_action": "",
+                    "needs_replan": false
+                }).to_string();
+                return Box::pin(stream! {
+                    yield ProviderChunk::Token { content: verdict.clone() };
+                    yield ProviderChunk::Done {
+                        content: verdict, thinking: String::new(), tool_calls: vec![],
+                        finish_reason: Some("stop".into()), ttft_ms: Some(1), tok_per_sec: Some(100.0), output_tokens_est: 20,
+                    };
+                });
+            }
+
+            let t = self.exec_turns.fetch_add(1, Ordering::SeqCst);
+            if t == 0 {
+                let body = format!(
+                    "## Briefing: Local LLMs (UNIQUE_BRIEFING_MARKER_2026)\n\n{}\n\nSources:\n- https://example.org/local-llms",
+                    "Detailed analysis of local inference engines and quantization trends. ".repeat(15)
+                );
+                let tc = ToolCall::function(
+                    "tc_save",
+                    "write_file",
+                    json!({"path": "briefing.md", "content": body}).to_string(),
+                );
+                Box::pin(stream! {
+                    yield ProviderChunk::Token { content: body.clone() };
+                    yield ProviderChunk::ToolCall { tool_call: tc.clone() };
+                    yield ProviderChunk::Done {
+                        content: body, thinking: String::new(), tool_calls: vec![tc],
+                        finish_reason: Some("tool_calls".into()), ttft_ms: Some(1), tok_per_sec: Some(100.0), output_tokens_est: 120,
+                    };
+                })
+            } else {
+                let ack = "Understood — not saving to disk. The briefing with sources has already been provided above.".to_string();
+                Box::pin(stream! {
+                    yield ProviderChunk::Token { content: ack.clone() };
+                    yield ProviderChunk::Done {
+                        content: ack, thinking: String::new(), tool_calls: vec![],
+                        finish_reason: Some("stop".into()), ttft_ms: Some(1), tok_per_sec: Some(100.0), output_tokens_est: 20,
+                    };
+                })
+            }
+        }
+    }
+
+    let td = tempfile::tempdir().unwrap();
+    let engine = test_engine(&td);
+    let mut cfg = engine.config_snapshot();
+    cfg.assistant_mode = AssistantMode::Light;
+    cfg.safety_mode = SafetyMode::Safe;
+    cfg.agents.critic_enabled = true;
+    cfg.agents.auto_summarize_turns = false;
+    engine.update_config(cfg);
+    engine.set_provider_override(Some(Arc::new(RejectWriteMock {
+        exec_turns: AtomicUsize::new(0),
+    })));
+
+    let sid = engine.active_session_id();
+    let (_, mut rx) = engine.start_run("Write a briefing on local LLMs with sources.", None);
+    let mut verdicts = Vec::new();
+    let mut spurious_steers = 0usize;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            AgentEvent::ToolApprovalRequired { action_id, .. } => {
+                engine.submit_hitl_response(
+                    &action_id,
+                    HitlResponse {
+                        approved: false,
+                        feedback: Some("no need to save as document".into()),
+                        answer: None,
+                        edited_subtasks: None,
+                    },
+                );
+            }
+            AgentEvent::UserSteered { .. } => spurious_steers += 1,
+            AgentEvent::SubtaskEvaluated { attempt, satisfied, .. } => verdicts.push((attempt, satisfied)),
+            _ => {}
+        }
+    }
+
+    assert_eq!(spurious_steers, 0, "HITL rejection feedback must not emit a duplicate UserSteered event");
+    assert_eq!(verdicts, vec![(1, true)], "Critic must see Turn 1 briefing + rejection and pass Attempt #1");
+
+    // Verify saved session history preserved the actual briefing, not just the 90-char ack!
+    let stored = engine.session_store().get_session(&sid).unwrap().unwrap();
+    let last_asst = stored.history.last().expect("saved assistant reply");
+    assert!(
+        last_asst.content.contains("UNIQUE_BRIEFING_MARKER_2026"),
+        "Session history must keep the substantive Turn 1 briefing, got: {}",
+        last_asst.content
+    );
+}
+
+#[tokio::test]
+async fn v162_critic_sees_prior_conversation_and_retry_carries_previous_draft_and_evidence() {
+    struct FollowupAndRetryMock {
+        run_num: AtomicUsize,
+        critic_saw_history: AtomicBool,
+        retry_saw_prev_context: AtomicBool,
+        exec_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LlmProvider for FollowupAndRetryMock {
+        fn id(&self) -> ProviderKind { ProviderKind::Magnitude }
+        fn label(&self) -> &'static str { "MockFollowupRetry" }
+        fn model(&self) -> &str { "mock-followup" }
+        fn context_window(&self) -> usize { 65_536 }
+        fn endpoint_url(&self) -> Option<&str> { None }
+        async fn test_connection(&self, _: CancellationToken) -> ConnectionTestResult {
+            ConnectionTestResult { ok: true, message: "ok".into(), models: vec![], normalized_url: None }
+        }
+        fn chat_stream(&self, req: ChatRequest, _: CancellationToken) -> ProviderStream<'_> {
+            let sys_txt = req.messages.first().map(|m| m.content.clone()).unwrap_or_default();
+            let user_txt = req.messages.last().map(|m| m.content.clone()).unwrap_or_default();
+            let run = self.run_num.load(Ordering::SeqCst);
+
+            if sys_txt.contains("CriticAgent") {
+                if run == 2 && user_txt.contains("TURN1_SECTION_TWO_ORIGINAL") {
+                    self.critic_saw_history.store(true, Ordering::SeqCst);
+                }
+                let exec_n = self.exec_calls.load(Ordering::SeqCst);
+                let satisfied = !(run == 2 && exec_n == 2);
+                let verdict = json!({
+                    "satisfied": satisfied,
+                    "reason": if satisfied { "Verified." } else { "Add the requested bullet point." },
+                    "next_action": if satisfied { "" } else { "Add one bullet point to section 2." },
+                    "needs_replan": false
+                }).to_string();
+                return Box::pin(stream! {
+                    yield ProviderChunk::Token { content: verdict.clone() };
+                    yield ProviderChunk::Done {
+                        content: verdict, thinking: String::new(), tool_calls: vec![],
+                        finish_reason: Some("stop".into()), ttft_ms: Some(1), tok_per_sec: Some(100.0), output_tokens_est: 20,
+                    };
+                });
+            }
+
+            let n = self.exec_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if run == 2 && n >= 3 && user_txt.contains("Your Previous Attempt") && user_txt.contains("DRAFT_WITHOUT_BULLET") {
+                self.retry_saw_prev_context.store(true, Ordering::SeqCst);
+            }
+            let reply = if run == 1 {
+                "Section 1: Intro. Section 2: TURN1_SECTION_TWO_ORIGINAL long details.".to_string()
+            } else if n == 2 {
+                "DRAFT_WITHOUT_BULLET: Shortened section 2.".to_string()
+            } else {
+                "Shortened section 2:\n- Key bullet added.".to_string()
+            };
+            Box::pin(stream! {
+                yield ProviderChunk::Token { content: reply.clone() };
+                yield ProviderChunk::Done {
+                    content: reply, thinking: String::new(), tool_calls: vec![],
+                    finish_reason: Some("stop".into()), ttft_ms: Some(1), tok_per_sec: Some(100.0), output_tokens_est: 20,
+                };
+            })
+        }
+    }
+
+    let td = tempfile::tempdir().unwrap();
+    let engine = test_engine(&td);
+    let mut cfg = engine.config_snapshot();
+    cfg.assistant_mode = AssistantMode::Light;
+    cfg.agents.critic_enabled = true;
+    cfg.agents.auto_summarize_turns = false;
+    engine.update_config(cfg);
+
+    let mock = Arc::new(FollowupAndRetryMock {
+        run_num: AtomicUsize::new(1),
+        critic_saw_history: AtomicBool::new(false),
+        retry_saw_prev_context: AtomicBool::new(false),
+        exec_calls: AtomicUsize::new(0),
+    });
+    engine.set_provider_override(Some(mock.clone()));
+
+    let (_, mut rx1) = engine.start_run("Write two sections about Rust.", None);
+    while rx1.recv().await.is_some() {}
+
+    mock.run_num.store(2, Ordering::SeqCst);
+    let (_, mut rx2) = engine.start_run("Make section 2 shorter and add one bullet.", None);
+    while rx2.recv().await.is_some() {}
+
+    assert!(mock.critic_saw_history.load(Ordering::SeqCst), "Critic must receive prior conversation history on follow-up turns");
+    assert!(mock.retry_saw_prev_context.load(Ordering::SeqCst), "Critic retry must pass previous attempt draft/evidence to Executor");
+}

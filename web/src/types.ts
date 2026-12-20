@@ -13,6 +13,39 @@ export type WebSearchBackend = 'duck_duck_go' | 'searxng' | 'gemini_grounding';
 export type LocalLockPolicy = 'active_run_with_grace' | 'strict_tab_lock';
 export type SubtaskStatus = 'pending' | 'running' | 'done' | 'failed';
 export type Role = 'system' | 'user' | 'assistant' | 'tool';
+export type ToolGroup =
+  | 'file_management'
+  | 'background_processes'
+  | 'api_and_diff'
+  | 'documents_and_os';
+export type SkillActivationState =
+  | 'builtin'
+  | 'router_injected'
+  | 'router_ready'
+  | 'pinned_on'
+  | 'pinned_off'
+  | 'off';
+
+export interface MissingSkillSuggestion {
+  suggested_name: string;
+  reason: string;
+  search_query: string;
+  dismissed: boolean;
+}
+
+export interface ToolGroupView {
+  id: ToolGroup;
+  label: string;
+  description: string;
+  state: 'router_on' | 'pinned_on' | 'pinned_off' | 'off';
+}
+
+export interface CuratedSkillPack {
+  id: string;
+  label: string;
+  source: string;
+  description: string;
+}
 
 export const PROVIDER_META: Record<
   ProviderKind,
@@ -88,6 +121,10 @@ export interface SkillsConfig {
   enabled: boolean;
   max_catalog_entries: number;
   disabled_skills: string[];
+  router_enabled?: boolean;
+  max_injected_skills?: number;
+  max_injected_chars?: number;
+  light_mode_builtin_only?: boolean;
 }
 
 export interface AppConfig {
@@ -131,6 +168,9 @@ export interface AppConfig {
     observation_offload_bytes: number;
     ollama_embeddings: boolean;
     debug_level: number;
+    helper_provider?: ProviderKind | null;
+    helper_model?: string | null;
+    create_edit_backups?: boolean;
   };
   web: WebConfig;
   skills: SkillsConfig;
@@ -153,16 +193,41 @@ export interface SessionOverrides {
   context_mode?: ContextMode | null;
   critic_enabled?: boolean | null;
   web_enabled?: boolean | null;
+  skill_router_enabled?: boolean | null;
+  active_skills?: string[] | null;
+  injected_skills?: string[];
+  pinned_skills_on?: string[];
+  pinned_skills_off?: string[];
+  active_tool_groups?: ToolGroup[];
+  pinned_tool_groups_on?: ToolGroup[];
+  pinned_tool_groups_off?: ToolGroup[];
+  missing_skill_suggestions?: MissingSkillSuggestion[];
 }
 
 export interface SkillSummary {
   name: string;
   description: string;
   source: string;
+  category?: string;
   path: string;
   enabled: boolean;
   has_scripts: boolean;
   has_references: boolean;
+  activation_state?: SkillActivationState;
+}
+
+export interface SkillsListPayload {
+  ok: boolean;
+  session_id?: string;
+  assistant_mode?: AssistantMode;
+  enabled: boolean;
+  router_enabled?: boolean;
+  light_mode_builtin_only?: boolean;
+  skills_dir: string;
+  skills: SkillSummary[];
+  tool_groups?: ToolGroupView[];
+  missing_skill_suggestions?: MissingSkillSuggestion[];
+  curated_packs?: CuratedSkillPack[];
 }
 
 export interface SkillDetail {
@@ -374,6 +439,7 @@ export interface DaemonStateResponse {
   config_path: string;
   active_session_id: string;
   active_history: ChatMessage[];
+  active_timeline_events?: unknown[];
   is_running: boolean;
   workspace_root: string;
   active_model: string;
@@ -438,6 +504,7 @@ export type AgentEvent =
   | { type: 'tool_executing'; name: string; args: Record<string, unknown> }
   | { type: 'tool_result'; name: string; ok: boolean; result: Record<string, unknown> }
   | { type: 'ask_user'; action_id: string; question: string }
+  | { type: 'user_steered'; message: string; timestamp: string }
   | { type: 'user_notification'; title: string; message: string }
   | { type: 'agent_message'; message: AgentBusMessage }
   | {
@@ -452,6 +519,15 @@ export type AgentEvent =
   | { type: 'scratchpad_updated'; scratchpad: ScratchpadSnapshot }
   | { type: 'context_compacted'; rolling_summary_chars: number; masked_observations: number }
   | { type: 'skill_loaded'; name: string; source: string }
+  | {
+      type: 'capabilities_routed';
+      phase: string;
+      active_skills: string[];
+      injected_skills: string[];
+      active_tool_groups: ToolGroup[];
+      reasoning: string;
+      missing_suggestions?: MissingSkillSuggestion[];
+    }
   | { type: 'interrupted'; message: string }
   | { type: 'error'; error: string }
   | {
@@ -516,6 +592,12 @@ export type TimelineItem =
     }
   | {
       id: string;
+      kind: 'user_steered';
+      message: string;
+      timestamp?: string;
+    }
+  | {
+      id: string;
       kind: 'critic';
       subtaskId: number;
       attempt: number;
@@ -532,4 +614,14 @@ export type TimelineItem =
       maskedObservations: number;
     }
   | { id: string; kind: 'skill_loaded'; name: string; source: string }
+  | {
+      id: string;
+      kind: 'capabilities_routed';
+      phase: string;
+      activeSkills: string[];
+      injectedSkills: string[];
+      activeToolGroups: ToolGroup[];
+      reasoning: string;
+      missingSuggestions: MissingSkillSuggestion[];
+    }
   | { id: string; kind: 'banner'; level: 'info' | 'warning' | 'error'; message: string };

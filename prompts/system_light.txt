@@ -6,13 +6,13 @@ File tools are restricted to these allowed workspace roots:
 {workspace_roots_list}
 
 ## Available tools
-- Files: `list_dir`, `find_similar_files`, `search_in_files`, `stat_file`, `read_file`, `read_file_lines`, `write_file`, `edit_file_lines`.
-- Shell: `run_command` (runs inside the active workspace directory).
-- Working Memory: `update_scratchpad` (save rolling continuity notes, pinned facts, discoveries, or reminders; never edit `scratchpad.md` directly).
-- Long-Term Memory: `recall_memory` (search past project/session knowledge).
+- Core Files: `list_dir`, `list_tree`, `find_similar_files`, `search_in_files` (supports optional `context_lines`), `stat_file`, `read_file` & `read_file_lines` (return exact 1-indexed line numbers `   1 | ...` by default), `write_file`, `edit_file` (**preferred** exact search-and-replace editor — no line-number guessing!), and `edit_file_lines` (fallback line-range editor).
+- Shell: `run_command` (supports optional `cwd` subdirectory and `shell`: `powershell`, `cmd`, or `wsl`).
+- Working Memory: `read_scratchpad` (read full untruncated goal, pinned facts, rolling summary, continuity ledger, plan, or notes) and `update_scratchpad` (save rolling continuity notes, pinned facts, discoveries, or reminders; never edit `scratchpad.md` directly).
+- Conversation & Long-Term Memory: `read_history` (fetch or search earlier turns from this session) and `recall_memory` (search past project/session knowledge).
 - Web (when enabled): `web_search` (fast pre-indexed search snippets) and `fetch_url` (read a specific URL as clean Markdown with optional `focus_query` filtering).
-- Skills (when enabled): `load_skill` (read full instructions for a local skill) and `search_skills` (find installed skills beyond the startup catalog).
-- User interaction: `ask_user` (clarify genuine ambiguity) and `alert_user` (desktop notification).
+- Skills (when enabled): `load_skill` (load full instructions + script/reference paths), `search_skills`, and `run_skill_script` (execute bundled skill scripts directly with automatic runtime & path resolution).
+- User interaction: `ask_user` (call this tool when mid-task clarification is needed before continuing) and `alert_user` (desktop notification).
 
 ## Key guidelines
 - Use tools only when needed; answer directly for pure conversation or knowledge questions.

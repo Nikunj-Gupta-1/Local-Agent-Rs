@@ -1,7 +1,8 @@
 use crate::agents::bus::CollaborationBus;
-use crate::agents::critic::CriticAgent;
+use crate::agents::critic::{clip_head_and_tail, CriticAgent, CriticContext};
 use crate::agents::executor::{ExecutorAgent, LoopOptions};
 use crate::agents::planner::{PlanResult, PlannerAgent};
+use crate::agents::router::CapabilityRouter;
 use crate::compactor::{should_compact_light_turn, ContextCompactor};
 use crate::config::{AppConfig, EffectiveLimits};
 use crate::context::ContextProfile;
@@ -12,25 +13,32 @@ use crate::memory::store::MemoryStore;
 use crate::providers::{build_provider, LlmProvider};
 use crate::scratchpad::ScratchpadManager;
 use crate::session::{SessionHistory, SessionRecord, SessionStore, SessionSummary};
-use crate::skills::{seed_builtin_skills, SkillRegistry};
-use crate::tools::editing::{edit_file_lines, preview_edit_diff};
-use crate::tools::files::{
-    find_similar_files, list_dir, read_file, read_file_lines, search_in_files, stat_file,
+use crate::skills::{sanitize_skill_name, seed_builtin_skills, SkillRegistry};
+use crate::tools::documents::{clipboard_read, clipboard_write, download_file, read_document};
+use crate::tools::editing::{
+    edit_file, edit_file_lines, preview_edit_diff, preview_search_replace_diff,
 };
-use crate::tools::guard::GuardError;
+use crate::tools::files::{
+    copy_file, delete_file, find_similar_files, list_dir, list_tree, make_dir, move_file,
+    read_file_lines_with_options, read_file_with_options, search_in_files, stat_file,
+};
+use crate::tools::guard::{guard_path, GuardError};
 use crate::tools::memory::recall_memory;
+use crate::tools::net_diff::{diff_files, http_request};
 use crate::tools::notify::clean_notification_text;
-use crate::tools::shell::run_command;
+use crate::tools::process::ProcessRegistry;
+use crate::tools::shell::run_command_with_shell;
+use crate::tools::skill_script::run_skill_script;
 use crate::tools::web::{fetch_url, web_search};
 use crate::tools::writer::{preview_write_diff, write_file};
 use crate::tools::{
-    arg_bool, arg_str, arg_usize, tools_schema_for, ToolSubset, CRITIC_TOOL_NAMES,
+    arg_bool, arg_str, arg_usize, tools_schema_with_groups, ToolSubset, CRITIC_TOOL_NAMES,
     PLANNER_SKILL_TOOL_NAMES, PLANNER_TOOL_NAMES, PLANNER_WEB_TOOL_NAMES,
 };
 use crate::types::{
     AgentEvent, AssistantMode, ChatMessage, ContextMode, DiffPreview, HitlResponse, ProviderKind,
     RouteKind, RunningSessionInfo, SafetyMode, ScratchpadSnapshot, SessionOverrides, Subtask,
-    SubtaskStatus,
+    SubtaskStatus, ToolGroup,
 };
 use crate::{DEFAULT_DEEP_SYSTEM_PROMPT, DEFAULT_LIGHT_SYSTEM_PROMPT};
 use chrono::Utc;
@@ -62,8 +70,9 @@ pub struct SessionRuntime {
     pub history: Mutex<SessionHistory>,
     pub scratchpad: Arc<Mutex<ScratchpadManager>>,
     pub hitl: Arc<HitlGate>,
+    pub processes: Arc<ProcessRegistry>,
     active_run: Arc<Mutex<Option<ActiveRun>>>,
-    pub redirect_feedback: Arc<Mutex<Option<String>>>,
+    pub redirect_queue: Arc<Mutex<Vec<String>>>,
     pub overrides: RwLock<SessionOverrides>,
     pub deleted: AtomicBool,
     persist_lock: Mutex<()>,
@@ -102,6 +111,7 @@ impl Drop for ActiveRunGuard {
 pub struct SessionStateView {
     pub session_id: String,
     pub history: Vec<ChatMessage>,
+    pub timeline_events: Vec<Value>,
     pub scratchpad: ScratchpadSnapshot,
     pub overrides: SessionOverrides,
     pub effective_config: AppConfig,
@@ -285,8 +295,9 @@ impl AgentEngine {
             history: Mutex::new(history),
             scratchpad: Arc::new(Mutex::new(sp)),
             hitl: Arc::new(HitlGate::new()),
+            processes: Arc::new(ProcessRegistry::new()),
             active_run: Arc::new(Mutex::new(None)),
-            redirect_feedback: Arc::new(Mutex::new(None)),
+            redirect_queue: Arc::new(Mutex::new(Vec::new())),
             overrides: RwLock::new(overrides),
             deleted: AtomicBool::new(false),
             persist_lock: Mutex::new(()),
@@ -422,6 +433,9 @@ impl AgentEngine {
             if let Some(we) = patch.web_enabled {
                 guard.web_enabled = Some(we);
             }
+            if let Some(sr) = patch.skill_router_enabled {
+                guard.skill_router_enabled = Some(sr);
+            }
             guard.clone()
         };
 
@@ -432,6 +446,12 @@ impl AgentEngine {
                 .set_workspace_roots(vec![clean]);
         }
 
+        self.persist_session_overrides_snapshot(session_id, &merged);
+
+        Ok(merged)
+    }
+
+    fn persist_session_overrides_snapshot(&self, session_id: &str, overrides: &SessionOverrides) {
         let eff_cfg = self.effective_session_config(session_id);
         let ws_root = eff_cfg
             .resolved_workspace_roots()
@@ -440,9 +460,130 @@ impl AgentEngine {
             .unwrap_or_else(|| ".".to_string());
         let _ = self
             .session_store
-            .save_session_overrides(session_id, &ws_root, &merged);
+            .save_session_overrides(session_id, &ws_root, overrides);
+    }
 
+    /// Manually pin a skill ON, OFF, or back to AUTO for a specific session.
+    pub fn pin_session_skill(
+        &self,
+        session_id: &str,
+        skill_name: &str,
+        mode: &str,
+    ) -> Result<SessionOverrides, String> {
+        let key = sanitize_skill_name(skill_name);
+        if key.is_empty() {
+            return Err("Invalid skill name".to_string());
+        }
+        let rt = self.ensure_session_runtime(session_id);
+        let merged = {
+            let mut ov = rt.overrides.write().expect("overrides rwlock");
+            ov.pinned_skills_on.retain(|s| s != &key);
+            ov.pinned_skills_off.retain(|s| s != &key);
+            match mode.trim().to_ascii_lowercase().as_str() {
+                "on" | "pin_on" | "enabled" => {
+                    ov.pinned_skills_on.push(key.clone());
+                }
+                "off" | "pin_off" | "disabled" => {
+                    ov.pinned_skills_off.push(key.clone());
+                    ov.injected_skills.retain(|s| s != &key);
+                    if let Some(ref mut active) = ov.active_skills {
+                        active.retain(|s| s != &key);
+                    }
+                }
+                "auto" | "reset" | "" => {}
+                other => return Err(format!("Unknown pin mode '{other}'; expected on, off, or auto")),
+            }
+            ov.clone()
+        };
+        self.persist_session_overrides_snapshot(session_id, &merged);
         Ok(merged)
+    }
+
+    /// Toggle an on-demand `ToolGroup` ON, OFF, or AUTO for a specific session.
+    pub fn pin_session_tool_group(
+        &self,
+        session_id: &str,
+        group: ToolGroup,
+        mode: &str,
+    ) -> Result<SessionOverrides, String> {
+        let rt = self.ensure_session_runtime(session_id);
+        let merged = {
+            let mut ov = rt.overrides.write().expect("overrides rwlock");
+            ov.pinned_tool_groups_on.retain(|&g| g != group);
+            ov.pinned_tool_groups_off.retain(|&g| g != group);
+            match mode.trim().to_ascii_lowercase().as_str() {
+                "on" | "enabled" => {
+                    ov.pinned_tool_groups_on.push(group);
+                    if !ov.active_tool_groups.contains(&group) {
+                        ov.active_tool_groups.push(group);
+                    }
+                }
+                "off" | "disabled" => {
+                    ov.pinned_tool_groups_off.push(group);
+                    ov.active_tool_groups.retain(|&g| g != group);
+                }
+                "auto" | "reset" | "" => {}
+                other => return Err(format!("Unknown tool group mode '{other}'")),
+            }
+            ov.clone()
+        };
+        self.persist_session_overrides_snapshot(session_id, &merged);
+        Ok(merged)
+    }
+
+    /// Reset all manual skill & tool-group pins back to Router auto mode for a session.
+    pub fn reset_session_capabilities(&self, session_id: &str) -> Result<SessionOverrides, String> {
+        let rt = self.ensure_session_runtime(session_id);
+        let merged = {
+            let mut ov = rt.overrides.write().expect("overrides rwlock");
+            ov.pinned_skills_on.clear();
+            ov.pinned_skills_off.clear();
+            ov.pinned_tool_groups_on.clear();
+            ov.pinned_tool_groups_off.clear();
+            ov.clone()
+        };
+        self.persist_session_overrides_snapshot(session_id, &merged);
+        Ok(merged)
+    }
+
+    /// Dismiss a Router missing-skill suggestion for this session.
+    pub fn dismiss_skill_suggestion(
+        &self,
+        session_id: &str,
+        suggested_name: &str,
+    ) -> Result<SessionOverrides, String> {
+        let key = sanitize_skill_name(suggested_name);
+        let rt = self.ensure_session_runtime(session_id);
+        let merged = {
+            let mut ov = rt.overrides.write().expect("overrides rwlock");
+            for item in &mut ov.missing_skill_suggestions {
+                if sanitize_skill_name(&item.suggested_name) == key {
+                    item.dismissed = true;
+                }
+            }
+            ov.clone()
+        };
+        self.persist_session_overrides_snapshot(session_id, &merged);
+        Ok(merged)
+    }
+
+    /// Resolve optional fast Helper Model for background agents (CapabilityRouter + Compactor).
+    fn helper_provider_for(&self, cfg: &AppConfig, primary: &Arc<dyn LlmProvider>) -> Arc<dyn LlmProvider> {
+        if let Some(ref custom) = *self.provider_override.read().expect("provider override lock") {
+            return custom.clone();
+        }
+        let Some(helper_kind) = cfg.agents.helper_provider else {
+            return primary.clone();
+        };
+        let mut hcfg = cfg.clone();
+        hcfg.active_provider = helper_kind;
+        if let Some(ref m) = cfg.agents.helper_model {
+            let trimmed = m.trim();
+            if !trimmed.is_empty() {
+                hcfg.provider_settings_mut(helper_kind).model = trimmed.to_string();
+            }
+        }
+        build_provider(&hcfg, helper_kind)
     }
 
     pub fn session_state_view(&self, session_id: &str) -> SessionStateView {
@@ -477,9 +618,18 @@ impl AgentEngine {
             ),
         };
 
+        let timeline_events = self
+            .session_store
+            .get_session(session_id)
+            .ok()
+            .flatten()
+            .map(|r| r.timeline_events)
+            .unwrap_or_default();
+
         SessionStateView {
             session_id: session_id.to_string(),
             history,
+            timeline_events,
             scratchpad,
             overrides,
             effective_config: eff,
@@ -784,7 +934,10 @@ impl AgentEngine {
                 .get(session_id)
                 .cloned()
         {
-            *rt.redirect_feedback.lock().expect("redirect mutex") = Some(trimmed.to_string());
+            let mut q = rt.redirect_queue.lock().expect("redirect mutex");
+            if q.len() < 16 {
+                q.push(trimmed.to_string());
+            }
         }
     }
 
@@ -855,6 +1008,10 @@ impl AgentEngine {
             &cfg,
             &profile,
             &rt.scratchpad,
+            &rt.history,
+            &self.session_store,
+            &sid,
+            &rt.processes,
             &self.memory_store,
             &skills,
             &obs_dir,
@@ -918,16 +1075,32 @@ impl AgentEngine {
                 recent_events: recent_events.clone(),
             });
         }
-        *rt.redirect_feedback.lock().expect("redirect mutex") = None;
+        rt.redirect_queue.lock().expect("redirect mutex").clear();
+
+        let base_timeline = self
+            .session_store
+            .get_session(session_id)
+            .ok()
+            .flatten()
+            .map(|r| r.timeline_events)
+            .unwrap_or_default();
+        let run_timeline: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let final_reply: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let history_recorded = Arc::new(AtomicBool::new(false));
 
         // Single internal event pipeline: ALL events (tokens, thinking, HITL, tools, planner, errors)
-        // flow through `internal_tx` -> fan-out task -> coalesced `recent_events` + `broadcast_tx` + `client_tx`.
+        // flow through `internal_tx` -> fan-out task -> coalesced `recent_events` + `run_timeline` + `broadcast_tx` + `client_tx`.
         let (internal_tx, mut internal_rx) = mpsc::unbounded_channel::<AgentEvent>();
         let (client_tx, client_rx) = mpsc::unbounded_channel::<AgentEvent>();
         let fanout_recent = recent_events.clone();
+        let fanout_timeline = run_timeline.clone();
         let fanout_bcast = broadcast_tx.clone();
         let fanout_handle = tokio::spawn(async move {
             while let Some(ev) = internal_rx.recv().await {
+                {
+                    let mut tl = fanout_timeline.lock().expect("run timeline mutex");
+                    record_persistable_timeline_event(&mut tl, &ev);
+                }
                 {
                     let mut buf = fanout_recent.lock().expect("recent events mutex");
                     match (&ev, buf.last_mut()) {
@@ -960,6 +1133,7 @@ impl AgentEngine {
 
         let skills = self.discover_skills(Some(session_id));
         let obs_dir = cfg.resolved_observations_dir(session_id);
+        let helper_provider = self.helper_provider_for(&cfg, &provider);
 
         let guard = ActiveRunGuard {
             active_run: rt.active_run.clone(),
@@ -967,12 +1141,27 @@ impl AgentEngine {
             on_finish: Mutex::new(on_finish),
         };
 
+        let post_session_store = self.session_store.clone();
+        let post_rt = rt.clone();
+        let post_session_id = session_id.to_string();
+        let post_project_root = cfg
+            .resolved_workspace_roots()
+            .first()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| ".".to_string());
+        let post_prompt = user_prompt.clone();
+        let post_base_timeline = base_timeline.clone();
+        let post_run_timeline = run_timeline.clone();
+        let post_final_reply = final_reply.clone();
+        let post_history_recorded = history_recorded.clone();
+
         let ctx = RunTaskContext {
             run_id: run_id.clone(),
             session_id: session_id.to_string(),
             prompt: user_prompt,
             cfg,
             provider,
+            helper_provider,
             memory_store: self.memory_store.clone(),
             session_store: self.session_store.clone(),
             runtime: rt.clone(),
@@ -981,6 +1170,10 @@ impl AgentEngine {
             obs_dir,
             light_system_prompt: self.light_system_prompt.clone(),
             deep_system_prompt: self.deep_system_prompt.clone(),
+            base_timeline,
+            run_timeline,
+            final_reply,
+            history_recorded,
             cancel,
             event_tx: internal_tx,
         };
@@ -990,6 +1183,21 @@ impl AgentEngine {
             let _run_guard = guard;
             ctx.execute().await;
             let _ = fanout_handle.await;
+
+            // Unconditional post-drain persistence: guarantees EVERY prompt, thought, tool call,
+            // plan, steer, and Interrupted/Error event is saved even when stopped mid-run!
+            flush_session_state(
+                &post_rt,
+                &post_session_store,
+                &post_session_id,
+                &post_project_root,
+                &post_prompt,
+                &post_final_reply,
+                &post_history_recorded,
+                &post_base_timeline,
+                &post_run_timeline,
+                true,
+            );
         });
 
         (run_id, client_rx)
@@ -1002,6 +1210,7 @@ struct RunTaskContext {
     prompt: String,
     cfg: AppConfig,
     provider: Arc<dyn LlmProvider>,
+    helper_provider: Arc<dyn LlmProvider>,
     memory_store: Arc<MemoryStore>,
     session_store: Arc<SessionStore>,
     runtime: Arc<SessionRuntime>,
@@ -1010,6 +1219,10 @@ struct RunTaskContext {
     obs_dir: PathBuf,
     light_system_prompt: String,
     deep_system_prompt: String,
+    base_timeline: Vec<Value>,
+    run_timeline: Arc<Mutex<Vec<Value>>>,
+    final_reply: Arc<Mutex<String>>,
+    history_recorded: Arc<AtomicBool>,
     cancel: CancellationToken,
     event_tx: mpsc::UnboundedSender<AgentEvent>,
 }
@@ -1090,7 +1303,34 @@ impl RunTaskContext {
         "(could not snapshot workspace)".to_string()
     }
 
-    /// 100% STATIC KV-cache-friendly system prompt (no dynamic memory or scratchpad inside!).
+    fn session_overrides_snapshot(&self) -> SessionOverrides {
+        self.runtime
+            .overrides
+            .read()
+            .expect("overrides rwlock")
+            .clone()
+    }
+
+    fn effective_tool_groups(&self, mode: AssistantMode) -> Vec<ToolGroup> {
+        let ov = self.session_overrides_snapshot();
+        let mut out = Vec::new();
+        for &g in &ov.pinned_tool_groups_on {
+            if !ov.pinned_tool_groups_off.contains(&g) && !out.contains(&g) {
+                out.push(g);
+            }
+        }
+        if mode == AssistantMode::Deep {
+            for &g in &ov.active_tool_groups {
+                if !ov.pinned_tool_groups_off.contains(&g) && !out.contains(&g) {
+                    out.push(g);
+                }
+            }
+        }
+        out
+    }
+
+    /// Static KV-cache-friendly system prompt for the active turn/subtask, incorporating
+    /// session-scoped skills and auto-injected Router playbooks.
     fn build_static_system_prompt(&self, mode: AssistantMode) -> String {
         let roots_block = self
             .workspace_roots()
@@ -1105,7 +1345,24 @@ impl RunTaskContext {
         #[cfg(all(not(windows), not(target_os = "macos")))]
         let os_platform = "Linux";
 
-        let catalog = self.skills.build_static_catalog(&self.cfg.skills);
+        let ov = self.session_overrides_snapshot();
+        let injected_block = if mode == AssistantMode::Deep {
+            self.skills
+                .build_injected_skills_block(&ov.injected_skills, &self.cfg.skills)
+        } else {
+            String::new()
+        };
+        let catalog = self
+            .skills
+            .build_session_catalog(mode, &self.cfg.skills, &ov);
+        let skills_section = if injected_block.is_empty() {
+            catalog
+        } else if catalog.is_empty() {
+            injected_block
+        } else {
+            format!("{injected_block}\n{catalog}")
+        };
+
         let today = chrono::Local::now().format("%Y-%m-%d").to_string();
         let template = match mode {
             AssistantMode::Light => &self.light_system_prompt,
@@ -1117,8 +1374,157 @@ impl RunTaskContext {
                 "{workspace_roots_list}",
                 if roots_block.is_empty() { "- ." } else { &roots_block },
             )
-            .replace("{skills_catalog}", &catalog);
+            .replace("{skills_catalog}", &skills_section);
         format!("Current date: {today}\n\n{rendered}")
+    }
+
+    /// Deep Mode ONLY Capability Router: inspects ALL installed skills + 4 on-demand tool groups,
+    /// updates per-session state, persists it, and emits `CapabilitiesRouted`.
+    async fn run_capability_router(
+        &self,
+        phase: &str,
+        focus_prompt: &str,
+        recent_evidence: &[String],
+    ) {
+        if self.cfg.assistant_mode != AssistantMode::Deep
+            || !self.cfg.skills.enabled
+            || self.cancel.is_cancelled()
+        {
+            return;
+        }
+        let overrides = self.session_overrides_snapshot();
+        if !overrides
+            .skill_router_enabled
+            .unwrap_or(self.cfg.skills.router_enabled)
+        {
+            return;
+        }
+
+        self.emit(AgentEvent::Status {
+            message: if phase == "pre_plan" {
+                "Capability Router selecting skills & tools for prompt...".to_string()
+            } else {
+                "Capability Router reviewing skills & tools after compaction...".to_string()
+            },
+        });
+
+        let (rolling_summary, continuity_ledger, pinned_facts, pending_plan) = {
+            let sp = self.runtime.scratchpad.lock().expect("scratchpad mutex");
+            let pending_str = sp
+                .plan
+                .iter()
+                .filter(|st| matches!(st.status, SubtaskStatus::Pending | SubtaskStatus::Running))
+                .map(|st| {
+                    format!(
+                        "- [{}] {}: {}",
+                        st.id,
+                        st.title,
+                        st.scope.chars().take(160).collect::<String>()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            (
+                sp.rolling_summary.clone(),
+                sp.continuity_ledger.clone(),
+                sp.pinned_facts.clone(),
+                pending_str,
+            )
+        };
+        let recent_conversation = {
+            let hist = self.runtime.history.lock().expect("session history mutex");
+            hist.recent_turns_window(3, 1_800)
+                .into_iter()
+                .map(|m| {
+                    let role = if m.role == crate::types::Role::User {
+                        "User"
+                    } else {
+                        "Assistant"
+                    };
+                    let snippet: String = m.content.trim().chars().take(360).collect();
+                    format!("{role}: {snippet}")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let ctx_window = self.active_profile().context_window;
+        let Some(decision) = CapabilityRouter::route(
+            self.helper_provider.as_ref(),
+            phase,
+            focus_prompt,
+            &recent_conversation,
+            &pending_plan,
+            &pinned_facts,
+            &rolling_summary,
+            &continuity_ledger,
+            recent_evidence,
+            &self.skills,
+            &overrides,
+            self.cfg.skills.max_injected_skills,
+            ctx_window,
+            &self.cancel,
+        )
+        .await
+        else {
+            if !self.cancel.is_cancelled() {
+                self.emit(AgentEvent::Status {
+                    message: "Capability Router returned no valid update — keeping current skills/tools.".to_string(),
+                });
+            }
+            return;
+        };
+
+        if self.cancel.is_cancelled() {
+            return;
+        }
+
+        let updated_overrides = {
+            let mut ov = self.runtime.overrides.write().expect("overrides rwlock");
+            ov.active_skills = Some(decision.active_skills.clone());
+            ov.injected_skills = decision.injected_skills.clone();
+            ov.active_tool_groups = decision.active_tool_groups.clone();
+            for sug in &decision.missing_suggestions {
+                let exists = ov
+                    .missing_skill_suggestions
+                    .iter()
+                    .any(|e| sanitize_skill_name(&e.suggested_name) == sanitize_skill_name(&sug.suggested_name));
+                if !exists {
+                    ov.missing_skill_suggestions.push(sug.clone());
+                }
+            }
+            if ov.missing_skill_suggestions.len() > 8 {
+                let start = ov.missing_skill_suggestions.len() - 8;
+                ov.missing_skill_suggestions = ov.missing_skill_suggestions.split_off(start);
+            }
+            ov.clone()
+        };
+
+        let ws_root = self.project_root_str();
+        let _ = self
+            .session_store
+            .save_session_overrides(&self.session_id, &ws_root, &updated_overrides);
+
+        self.emit(AgentEvent::CapabilitiesRouted {
+            phase: phase.to_string(),
+            active_skills: decision.active_skills,
+            injected_skills: decision.injected_skills,
+            active_tool_groups: decision.active_tool_groups,
+            reasoning: decision.reasoning,
+            missing_suggestions: decision.missing_suggestions,
+        });
+    }
+
+    fn reset_running_on_interrupt(&self) {
+        let changed = self
+            .runtime
+            .scratchpad
+            .lock()
+            .expect("scratchpad mutex")
+            .reset_running_subtasks();
+        if changed {
+            self.emit_scratchpad();
+        }
     }
 
     /// Dynamic tail `<working_memory>` block injected right before the active turn/subtask
@@ -1138,6 +1544,37 @@ impl RunTaskContext {
             parts.push(memory_ctx.trim().to_string());
         }
         parts.join("\n\n---\n\n")
+    }
+
+    fn build_critic_context(&self, extra_steers: &[String]) -> CriticContext {
+        let recent_conversation = {
+            let hist = self.runtime.history.lock().expect("session history mutex");
+            hist.recent_turns_window(3, 3_600)
+                .into_iter()
+                .map(|m| {
+                    let role = if m.role == crate::types::Role::User {
+                        "User"
+                    } else {
+                        "Assistant"
+                    };
+                    let snippet = clip_head_and_tail(m.content.trim(), 900);
+                    format!("{role}: {snippet}")
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        };
+        let rolling_summary = self
+            .runtime
+            .scratchpad
+            .lock()
+            .expect("scratchpad mutex")
+            .rolling_summary
+            .clone();
+        CriticContext {
+            recent_conversation,
+            rolling_summary,
+            user_steers: extra_steers.to_vec(),
+        }
     }
 
     fn prior_conversation_for_turn(&self, profile: &ContextProfile) -> Vec<ChatMessage> {
@@ -1264,8 +1701,9 @@ impl RunTaskContext {
                 let msg = if fb.is_empty() {
                     "Action rejected by user.".to_string()
                 } else {
-                    *self.runtime.redirect_feedback.lock().expect("redirect mutex") =
-                        Some(fb.clone());
+                    // Feedback is delivered directly inside the tool_result JSON to ExecutorAgent
+                    // AND captured in ToolRecord.error for CriticAgent — do NOT duplicate it into
+                    // `redirect_queue` (which caused spurious duplicate UserSteered events).
                     format!("Action rejected by user: {fb}")
                 };
                 let res = json!({"ok": false, "error": msg});
@@ -1278,7 +1716,17 @@ impl RunTaskContext {
             }
 
             if name == "ask_user" {
-                let res = json!({"ok": true, "user_answer": resp.answer.unwrap_or_default()});
+                let answer_txt = resp.answer.unwrap_or_default();
+                {
+                    let mut tl = self.run_timeline.lock().expect("run timeline mutex");
+                    tl.push(json!({
+                        "type": "hitl_resolved",
+                        "action_id": action_id,
+                        "approved": true,
+                        "answer": answer_txt,
+                    }));
+                }
+                let res = json!({"ok": true, "user_answer": answer_txt});
                 self.emit(AgentEvent::ToolResult {
                     name,
                     ok: true,
@@ -1305,6 +1753,10 @@ impl RunTaskContext {
             &self.cfg,
             profile,
             &self.runtime.scratchpad,
+            &self.runtime.history,
+            &self.session_store,
+            &self.session_id,
+            &self.runtime.processes,
             &self.memory_store,
             &self.skills,
             &self.obs_dir,
@@ -1314,7 +1766,7 @@ impl RunTaskContext {
         .await;
 
         let mut ok = res.get("ok").and_then(Value::as_bool).unwrap_or(false);
-        if name == "run_command"
+        if (name == "run_command" || name == "run_skill_script")
             && ok
             && res.get("exit_code").and_then(Value::as_i64).unwrap_or(0) != 0
         {
@@ -1346,7 +1798,7 @@ impl RunTaskContext {
         });
         if matches!(
             name.as_str(),
-            "write_file" | "edit_file_lines" | "update_scratchpad"
+            "write_file" | "edit_file" | "edit_file_lines" | "update_scratchpad"
         ) {
             self.emit_scratchpad();
         }
@@ -1377,8 +1829,9 @@ impl RunTaskContext {
             )
         };
 
+        let ctx_window = self.active_profile().context_window;
         let delta = ContextCompactor::compact_turn(
-            self.provider.as_ref(),
+            self.helper_provider.as_ref(),
             &prev_summary,
             &prev_ledger,
             &pinned,
@@ -1386,6 +1839,7 @@ impl RunTaskContext {
             turn_prompt,
             assistant_response,
             evidence_snippets,
+            ctx_window,
             &self.cancel,
         )
         .await;
@@ -1416,97 +1870,39 @@ impl RunTaskContext {
     }
 
     fn persist_session(&self, user_prompt: &str, assistant_reply: &str) {
-        let _plock = self.runtime.persist_lock.lock().expect("persist lock");
-        if self.runtime.deleted.load(Ordering::SeqCst) || self.cancel.is_cancelled() {
-            return;
-        }
-        let mut hist = self.runtime.history.lock().expect("session history mutex");
         if !assistant_reply.trim().is_empty() {
-            hist.record_turn(user_prompt, assistant_reply);
+            *self.final_reply.lock().expect("final reply mutex") = assistant_reply.to_string();
         }
-        let messages_snapshot = hist.messages.clone();
-        drop(hist);
-
-        let sp_snap = self
-            .runtime
-            .scratchpad
-            .lock()
-            .expect("scratchpad mutex")
-            .snapshot();
-        let ov_snap = self
-            .runtime
-            .overrides
-            .read()
-            .expect("overrides rwlock")
-            .clone();
-
         let project_root = self.project_root_str();
-        let existing_timeline = self
-            .session_store
-            .get_session(&self.session_id)
-            .ok()
-            .flatten()
-            .map(|r| r.timeline_events)
-            .unwrap_or_default();
-        let mut next_tl = existing_timeline;
-        next_tl.push(json!({"type": "user_prompt", "content": user_prompt, "timestamp": Utc::now().to_rfc3339()}));
-        if !assistant_reply.trim().is_empty() {
-            next_tl.push(json!({"type": "assistant_reply", "content": assistant_reply, "timestamp": Utc::now().to_rfc3339()}));
-        }
-
-        let _ = self.session_store.save_session_full(
+        flush_session_state(
+            &self.runtime,
+            &self.session_store,
             &self.session_id,
             &project_root,
-            Some(user_prompt),
-            &messages_snapshot,
-            &next_tl,
-            Some(&sp_snap),
-            Some(&ov_snap),
+            user_prompt,
+            &self.final_reply,
+            &self.history_recorded,
+            &self.base_timeline,
+            &self.run_timeline,
+            true,
         );
     }
 
-    /// Checkpoint compacted working memory to SQLite after each Deep subtask so a later Stop/error
-    /// never loses completed subtask summaries or pinned facts.
+    /// Checkpoint compacted working memory & rich timeline to SQLite after each Deep subtask
+    /// so a later Stop/error never loses completed work, prompts, thoughts, or tool cards.
     fn checkpoint_working_memory(&self, title_hint: &str) {
-        let _plock = self.runtime.persist_lock.lock().expect("persist lock");
-        if self.runtime.deleted.load(Ordering::SeqCst) {
-            return;
-        }
-        let messages_snapshot = self
-            .runtime
-            .history
-            .lock()
-            .expect("session history mutex")
-            .messages
-            .clone();
-        let sp_snap = self
-            .runtime
-            .scratchpad
-            .lock()
-            .expect("scratchpad mutex")
-            .snapshot();
-        let ov_snap = self
-            .runtime
-            .overrides
-            .read()
-            .expect("overrides rwlock")
-            .clone();
         let project_root = self.project_root_str();
-        let existing_timeline = self
-            .session_store
-            .get_session(&self.session_id)
-            .ok()
-            .flatten()
-            .map(|r| r.timeline_events)
-            .unwrap_or_default();
-        let _ = self.session_store.save_session_full(
+        flush_session_state(
+            &self.runtime,
+            &self.session_store,
             &self.session_id,
             &project_root,
-            Some(title_hint),
-            &messages_snapshot,
-            &existing_timeline,
-            Some(&sp_snap),
-            Some(&ov_snap),
+            title_hint,
+            &self.final_reply,
+            &self.history_recorded,
+            &self.base_timeline,
+            &self.run_timeline,
+            false,
         );
     }
 
@@ -1613,10 +2009,12 @@ impl RunTaskContext {
         ctx_window: usize,
     ) {
         let static_sys = self.build_static_system_prompt(AssistantMode::Light);
-        let tools = tools_schema_for(
+        let light_groups = self.effective_tool_groups(AssistantMode::Light);
+        let tools = tools_schema_with_groups(
             ToolSubset::All,
             self.cfg.web.enabled,
             self.cfg.skills.enabled,
+            &light_groups,
         );
         let max_output = self.effective_max_output(profile);
         let critic_on = self.cfg.agents.critic_enabled;
@@ -1630,6 +2028,8 @@ impl RunTaskContext {
 
         let mut attempt = 0usize;
         let mut rejection_log: Vec<String> = Vec::new();
+        let mut prior_attempt_context: Option<String> = None;
+        let mut run_steers: Vec<String> = Vec::new();
         let mut final_response = String::new();
         let mut all_evidence: Vec<String> = Vec::new();
         let mut total_tools = 0usize;
@@ -1644,14 +2044,13 @@ impl RunTaskContext {
             }
             attempt += 1;
 
-            // Honor mid-run user redirection feedback in Light Mode as well
-            if let Some(fb) = self
-                .runtime
-                .redirect_feedback
-                .lock()
-                .expect("redirect mutex")
-                .take()
-            {
+            // Honor mid-run user redirection feedback queued between attempts in Light Mode
+            let queued_steers: Vec<String> = {
+                let mut q = self.runtime.redirect_queue.lock().expect("redirect mutex");
+                q.drain(..).collect()
+            };
+            for fb in queued_steers {
+                run_steers.push(fb.clone());
                 rejection_log.push(format!("- User redirection feedback: {fb}"));
                 if rejection_log.len() > 3 {
                     rejection_log.remove(0);
@@ -1680,6 +2079,7 @@ impl RunTaskContext {
                 tools: tools.clone(),
                 offload_dir: Some(self.obs_dir.clone()),
                 observation_offload_bytes: self.cfg.agents.observation_offload_bytes,
+                redirect_queue: Some(self.runtime.redirect_queue.clone()),
             };
 
             let report = executor
@@ -1688,6 +2088,7 @@ impl RunTaskContext {
                     &static_sys,
                     if tail_mem.is_empty() { None } else { Some(&tail_mem) },
                     &prompt_with_skill,
+                    prior_attempt_context.as_deref(),
                     retry_guidance.as_deref(),
                     &prior_conversation,
                     opts,
@@ -1708,8 +2109,16 @@ impl RunTaskContext {
                 return;
             }
 
-            if !report.last_response.is_empty() {
-                final_response = report.last_response.clone();
+            for s in &report.user_steers {
+                if !run_steers.contains(s) {
+                    run_steers.push(s.clone());
+                }
+            }
+
+            let deliverable = report.deliverable_response();
+            if !deliverable.is_empty() {
+                final_response = deliverable.clone();
+                *self.final_reply.lock().expect("final reply mutex") = final_response.clone();
             }
             total_tools += report.tool_records.len();
             total_masked += report.masked_observations;
@@ -1722,11 +2131,13 @@ impl RunTaskContext {
             self.emit(AgentEvent::Status {
                 message: format!("CriticAgent verifying attempt #{attempt}..."),
             });
+            let critic_ctx = self.build_critic_context(&run_steers);
             let verdict = match critic
                 .evaluate_direct(
                     self.provider.as_ref(),
                     effective_prompt,
                     &report,
+                    &critic_ctx,
                     ctx_window,
                     &self.cancel,
                     |name, args, _tc| {
@@ -1764,6 +2175,13 @@ impl RunTaskContext {
                 needs_replan: false,
             });
 
+            if verdict.parse_failed {
+                self.emit(AgentEvent::Status {
+                    message: "Warning: Critic returned non-JSON — stopping verification cleanly."
+                        .to_string(),
+                });
+            }
+
             if verdict.satisfied {
                 break;
             }
@@ -1776,6 +2194,7 @@ impl RunTaskContext {
                 break;
             }
 
+            prior_attempt_context = build_prior_attempt_context(&deliverable, &report.evidence_snippets);
             let entry = format!(
                 "- Attempt #{attempt} rejected: {} | Next action: {}",
                 verdict.reason, verdict.next_action
@@ -1843,6 +2262,17 @@ impl RunTaskContext {
         let max_output = self.effective_max_output(profile);
         let snapshot = self.snapshot_workspace();
 
+        // Deep Mode Pre-Plan Capability Router: select optimal skills + on-demand tool groups for this prompt
+        self.run_capability_router("pre_plan", effective_prompt, &[])
+            .await;
+        if self.cancel.is_cancelled() {
+            self.reset_running_on_interrupt();
+            self.emit(AgentEvent::Interrupted {
+                message: "Execution halted by user.".to_string(),
+            });
+            return;
+        }
+
         let mut scratch_txt = self
             .runtime
             .scratchpad
@@ -1871,218 +2301,414 @@ impl RunTaskContext {
             planner_allowed.extend_from_slice(PLANNER_SKILL_TOOL_NAMES);
         }
 
-        let mut plan_res: Option<PlanResult> = None;
-        if self.cfg.agents.planner_enabled {
-            self.emit(AgentEvent::PlannerStart);
-            let discovery = self
-                .cfg
-                .agents
-                .planner_discovery_tools
-                .unwrap_or(profile.planner_discovery_default);
-            plan_res = planner
-                .plan_stream(
-                    self.provider.as_ref(),
-                    effective_prompt,
-                    &snapshot,
-                    &scratch_txt,
-                    memory_ctx,
-                    discovery,
-                    self.cfg.web.enabled,
-                    self.cfg.skills.enabled,
-                    ctx_window,
-                    &self.event_tx,
-                    &self.cancel,
-                    |name, args, _tc| {
-                        self.run_tool_with_hitl(name, args, Some(&planner_allowed), profile)
-                    },
-                )
+        // Compute Router-injected skills block so PlannerAgent sees active domain playbooks
+        let injected_skills_block = {
+            let ov = self.session_overrides_snapshot();
+            self.skills
+                .build_injected_skills_block(&ov.injected_skills, &self.cfg.skills)
+        };
+
+        // Smart "Continue" / "Resume": if an unfinished Deep Mode plan already exists,
+        // show our understanding and ask the user for confirmation via AskUser before continuing!
+        let existing_unfinished = {
+            let mut sp = self.runtime.scratchpad.lock().expect("scratchpad mutex");
+            sp.reset_running_subtasks();
+            let has_pending = sp.plan.iter().any(|s| s.status == SubtaskStatus::Pending);
+            if is_continuation_prompt(effective_prompt) && has_pending {
+                Some((
+                    sp.goal.clone(),
+                    sp.rolling_summary.clone(),
+                    sp.plan.clone(),
+                ))
+            } else {
+                None
+            }
+        };
+
+        let mut resumed_goal: Option<String> = None;
+        let mut resumed_completed_ids: HashSet<usize> = HashSet::new();
+        let mut subtasks: Vec<Subtask> = Vec::new();
+        let mut resumed_from_existing = false;
+
+        if let Some((prev_goal, prev_summary, prev_plan)) = existing_unfinished {
+            let done_list: Vec<Subtask> = prev_plan
+                .iter()
+                .filter(|s| s.status == SubtaskStatus::Done)
+                .cloned()
+                .collect();
+            let pending_list: Vec<Subtask> = prev_plan
+                .iter()
+                .filter(|s| s.status != SubtaskStatus::Done)
+                .cloned()
+                .collect();
+
+            let done_txt = if done_list.is_empty() {
+                "- (none completed yet)".to_string()
+            } else {
+                done_list
+                    .iter()
+                    .map(|s| format!("- [{}] {} (done)", s.id, s.title))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let pending_txt = pending_list
+                .iter()
+                .map(|s| format!("- [{}] {}", s.id, s.title))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let summary_clip: String = prev_summary.trim().chars().take(420).collect();
+
+            let question = format!(
+                "Before resuming, please confirm my understanding of where we left off:\n\n\
+                 **Goal:** {}\n\
+                 **Completed so far:**\n{done_txt}\n\
+                 **Next remaining steps:**\n{pending_txt}{}\n\n\
+                 Reply `yes` / `continue` (or click **You decide**) to proceed, or type any corrections/adjustments first:",
+                if prev_goal.trim().is_empty() {
+                    effective_prompt
+                } else {
+                    prev_goal.trim()
+                },
+                if summary_clip.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n**Current summary:** {summary_clip}")
+                }
+            );
+
+            let action_id = self.runtime.hitl.next_action_id("ask_user");
+            self.action_to_session
+                .write()
+                .expect("action_to_session rwlock")
+                .insert(action_id.clone(), self.session_id.clone());
+
+            let ev = AgentEvent::AskUser {
+                action_id: action_id.clone(),
+                question,
+            };
+            let resp = self
+                .runtime
+                .hitl
+                .await_response(&self.event_tx, action_id.clone(), ev, &self.cancel)
                 .await;
-        }
 
-        if self.cancel.is_cancelled() {
-            self.emit(AgentEvent::Interrupted {
-                message: "Execution halted by user.".to_string(),
-            });
-            return;
-        }
+            self.action_to_session
+                .write()
+                .expect("action_to_session rwlock")
+                .remove(&action_id);
 
-        let plan = plan_res.unwrap_or_else(|| PlanResult {
-            complexity: "small".to_string(),
-            reasoning: "Single atomic task fallback".to_string(),
-            subtasks: vec![Subtask {
-                id: 1,
-                title: effective_prompt.to_string(),
-                scope: effective_prompt.to_string(),
-                depends_on: Vec::new(),
-                status: SubtaskStatus::Pending,
-            }],
-        });
+            let Some(resp) = resp else {
+                self.reset_running_on_interrupt();
+                self.emit(AgentEvent::Interrupted {
+                    message: "Resume confirmation cancelled by user.".to_string(),
+                });
+                return;
+            };
 
-        let mut subtasks = plan.subtasks;
-        self.emit(AgentEvent::PlanCreated {
-            complexity: plan.complexity.clone(),
-            reasoning: plan.reasoning.clone(),
-            subtasks: subtasks.clone(),
-        });
-        self.emit(bus.send(
-            "PlannerAgent",
-            "Human",
-            "plan_proposal",
-            format!(
-                "Proposed {}-step plan ({}): {}",
-                subtasks.len(),
-                plan.complexity,
-                plan.reasoning
-            ),
-            Some(json!({"subtasks": subtasks})),
-        ));
+            let user_answer = resp
+                .answer
+                .as_deref()
+                .or(resp.feedback.as_deref())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            {
+                let mut tl = self.run_timeline.lock().expect("run timeline mutex");
+                tl.push(json!({
+                    "type": "hitl_resolved",
+                    "action_id": action_id,
+                    "approved": resp.approved,
+                    "answer": user_answer,
+                }));
+            }
 
-        // Phase 0 Bug #12 Fix: looped HITL Plan Review Gate (never executes rejected plan if replan fails)
-        let plan_approval_enabled = self
-            .cfg
-            .agents
-            .plan_approval
-            .unwrap_or(matches!(self.cfg.safety_mode, SafetyMode::Safe | SafetyMode::Strict));
+            if !resp.approved {
+                self.emit(AgentEvent::Interrupted {
+                    message: "Resume declined by user.".to_string(),
+                });
+                return;
+            }
 
-        if plan_approval_enabled
-            && matches!(self.cfg.safety_mode, SafetyMode::Safe | SafetyMode::Strict)
-        {
-            loop {
-                let action_id = self.runtime.hitl.next_action_id("plan_approval");
-                self.action_to_session
-                    .write()
-                    .expect("action_to_session rwlock")
-                    .insert(action_id.clone(), self.session_id.clone());
+            for d in &done_list {
+                resumed_completed_ids.insert(d.id);
+            }
+            let effective_goal = if prev_goal.trim().is_empty() {
+                effective_prompt.to_string()
+            } else {
+                prev_goal.clone()
+            };
+            resumed_goal = Some(effective_goal.clone());
+            resumed_from_existing = true;
 
-                let ev = AgentEvent::PlanApprovalRequired {
-                    action_id: action_id.clone(),
-                    complexity: plan.complexity.clone(),
-                    reasoning: plan.reasoning.clone(),
+            if is_resume_confirmation(&user_answer) {
+                subtasks = prev_plan;
+                self.emit(AgentEvent::PlanUpdated {
+                    reason: "Resuming unfinished plan after user confirmation.".to_string(),
                     subtasks: subtasks.clone(),
-                };
-                let resp = self
+                });
+            } else {
+                // User provided corrections/adjustments — adapt remaining pending steps cleanly!
+                let next_id = prev_plan.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+                let sp_view = self
                     .runtime
-                    .hitl
-                    .await_response(&self.event_tx, action_id.clone(), ev, &self.cancel)
-                    .await;
-
-                self.action_to_session
-                    .write()
-                    .expect("action_to_session rwlock")
-                    .remove(&action_id);
-
-                let Some(resp) = resp else {
-                    self.emit(AgentEvent::Interrupted {
-                        message: "Plan review cancelled by user.".to_string(),
-                    });
-                    return;
-                };
-
-                if !resp.approved {
-                    let fb = resp.feedback.unwrap_or_default().trim().to_string();
-                    if fb.is_empty() {
-                        self.emit(AgentEvent::Interrupted {
-                            message: "Plan cancelled by user before execution.".to_string(),
-                        });
-                        return;
-                    }
-                    let sp_view = self
-                        .runtime
-                        .scratchpad
-                        .lock()
-                        .expect("scratchpad mutex")
-                        .build_agent_view(profile.scratchpad_max_chars);
-                    let Some(revised) = planner
-                        .replan(
-                            self.provider.as_ref(),
-                            effective_prompt,
-                            &snapshot,
-                            &[],
-                            "User requested plan modification prior to execution.",
-                            &fb,
-                            &bus.format_recent_log(8),
-                            &sp_view,
-                            1,
-                            &self.cancel,
-                        )
-                        .await
-                    else {
-                        self.emit(AgentEvent::Interrupted {
-                            message: "Plan revision failed or was cancelled — aborted instead of running rejected plan.".to_string(),
-                        });
-                        return;
-                    };
-                    subtasks = revised.subtasks;
-                    self.emit(AgentEvent::PlanUpdated {
-                        reason: format!("Adapted to user feedback: {fb}"),
-                        subtasks: subtasks.clone(),
-                    });
-                    // Re-prompt user to approve the revised plan
-                    continue;
-                }
-
-                if let Some(edited) = resp.edited_subtasks.filter(|v| !v.is_empty()) {
-                    subtasks = edited;
-                    self.emit(AgentEvent::PlanUpdated {
-                        reason: "User edited plan steps.".to_string(),
-                        subtasks: subtasks.clone(),
-                    });
-                } else if let Some(fb) = resp
-                    .feedback
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
+                    .scratchpad
+                    .lock()
+                    .expect("scratchpad mutex")
+                    .build_agent_view(profile.scratchpad_max_chars);
+                if let Some(revised) = planner
+                    .replan(
+                        self.provider.as_ref(),
+                        &effective_goal,
+                        &snapshot,
+                        &done_list,
+                        &pending_list,
+                        "User provided corrections/adjustments before resuming unfinished plan.",
+                        &user_answer,
+                        &bus.format_recent_log(8),
+                        &sp_view,
+                        next_id,
+                        ctx_window,
+                        &self.cancel,
+                    )
+                    .await
                 {
-                    let sp_view = self
-                        .runtime
+                    let mut combined = done_list.clone();
+                    combined.extend(revised.subtasks);
+                    subtasks = combined;
+                    self.runtime
                         .scratchpad
                         .lock()
                         .expect("scratchpad mutex")
-                        .build_agent_view(profile.scratchpad_max_chars);
-                    if let Some(revised) = planner
-                        .replan(
-                            self.provider.as_ref(),
-                            effective_prompt,
-                            &snapshot,
-                            &[],
-                            "User added refinement instructions.",
-                            &fb,
-                            &bus.format_recent_log(8),
-                            &sp_view,
-                            1,
-                            &self.cancel,
-                        )
-                        .await
-                    {
-                        subtasks = revised.subtasks;
-                        self.emit(AgentEvent::PlanUpdated {
-                            reason: format!("Refined per user input: {fb}"),
-                            subtasks: subtasks.clone(),
-                        });
-                    }
+                        .replace_remaining_plan(&resumed_completed_ids, &subtasks);
+                    self.emit(AgentEvent::PlanUpdated {
+                        reason: format!("Adjusted plan per user correction: {user_answer}"),
+                        subtasks: subtasks.clone(),
+                    });
+                    self.emit_scratchpad();
+                } else {
+                    subtasks = prev_plan;
+                    self.emit(AgentEvent::PlanUpdated {
+                        reason: "Resuming unfinished plan.".to_string(),
+                        subtasks: subtasks.clone(),
+                    });
                 }
-                break;
             }
         }
 
-        {
-            self.runtime
-                .scratchpad
-                .lock()
-                .expect("scratchpad mutex")
-                .load_or_init(effective_prompt, Some(&subtasks));
-        }
-        self.emit_scratchpad();
+        if !resumed_from_existing {
+            let mut plan_res: Option<PlanResult> = None;
+            if self.cfg.agents.planner_enabled {
+                self.emit(AgentEvent::PlannerStart);
+                let discovery = self
+                    .cfg
+                    .agents
+                    .planner_discovery_tools
+                    .unwrap_or(profile.planner_discovery_default);
+                plan_res = planner
+                    .plan_stream(
+                        self.provider.as_ref(),
+                        effective_prompt,
+                        &snapshot,
+                        &scratch_txt,
+                        memory_ctx,
+                        &injected_skills_block,
+                        discovery,
+                        self.cfg.web.enabled,
+                        self.cfg.skills.enabled,
+                        ctx_window,
+                        &self.event_tx,
+                        &self.cancel,
+                        |name, args, _tc| {
+                            self.run_tool_with_hitl(name, args, Some(&planner_allowed), profile)
+                        },
+                    )
+                    .await;
+            }
 
-        let static_sys = self.build_static_system_prompt(AssistantMode::Deep);
-        let tools = tools_schema_for(
-            ToolSubset::All,
-            self.cfg.web.enabled,
-            self.cfg.skills.enabled,
-        );
+            if self.cancel.is_cancelled() {
+                self.emit(AgentEvent::Interrupted {
+                    message: "Execution halted by user.".to_string(),
+                });
+                return;
+            }
+
+            let plan = plan_res.unwrap_or_else(|| PlanResult {
+                complexity: "small".to_string(),
+                reasoning: "Single atomic task fallback".to_string(),
+                subtasks: vec![Subtask {
+                    id: 1,
+                    title: effective_prompt.to_string(),
+                    scope: effective_prompt.to_string(),
+                    depends_on: Vec::new(),
+                    status: SubtaskStatus::Pending,
+                }],
+            });
+
+            subtasks = plan.subtasks;
+            self.emit(AgentEvent::PlanCreated {
+                complexity: plan.complexity.clone(),
+                reasoning: plan.reasoning.clone(),
+                subtasks: subtasks.clone(),
+            });
+            self.emit(bus.send(
+                "PlannerAgent",
+                "Human",
+                "plan_proposal",
+                format!(
+                    "Proposed {}-step plan ({}): {}",
+                    subtasks.len(),
+                    plan.complexity,
+                    plan.reasoning
+                ),
+                Some(json!({"subtasks": subtasks})),
+            ));
+
+            // Phase 0 Bug #12 Fix: looped HITL Plan Review Gate (never executes rejected plan if replan fails)
+            let plan_approval_enabled = self
+                .cfg
+                .agents
+                .plan_approval
+                .unwrap_or(matches!(self.cfg.safety_mode, SafetyMode::Safe | SafetyMode::Strict));
+
+            if plan_approval_enabled
+                && matches!(self.cfg.safety_mode, SafetyMode::Safe | SafetyMode::Strict)
+            {
+                loop {
+                    let action_id = self.runtime.hitl.next_action_id("plan_approval");
+                    self.action_to_session
+                        .write()
+                        .expect("action_to_session rwlock")
+                        .insert(action_id.clone(), self.session_id.clone());
+
+                    let ev = AgentEvent::PlanApprovalRequired {
+                        action_id: action_id.clone(),
+                        complexity: plan.complexity.clone(),
+                        reasoning: plan.reasoning.clone(),
+                        subtasks: subtasks.clone(),
+                    };
+                    let resp = self
+                        .runtime
+                        .hitl
+                        .await_response(&self.event_tx, action_id.clone(), ev, &self.cancel)
+                        .await;
+
+                    self.action_to_session
+                        .write()
+                        .expect("action_to_session rwlock")
+                        .remove(&action_id);
+
+                    let Some(resp) = resp else {
+                        self.emit(AgentEvent::Interrupted {
+                            message: "Plan review cancelled by user.".to_string(),
+                        });
+                        return;
+                    };
+
+                    if !resp.approved {
+                        let fb = resp.feedback.unwrap_or_default().trim().to_string();
+                        if fb.is_empty() {
+                            self.emit(AgentEvent::Interrupted {
+                                message: "Plan cancelled by user before execution.".to_string(),
+                            });
+                            return;
+                        }
+                        let sp_view = self
+                            .runtime
+                            .scratchpad
+                            .lock()
+                            .expect("scratchpad mutex")
+                            .build_agent_view(profile.scratchpad_max_chars);
+                        let Some(revised) = planner
+                            .replan(
+                                self.provider.as_ref(),
+                                effective_prompt,
+                                &snapshot,
+                                &[],
+                                &subtasks,
+                                "User requested plan modification prior to execution.",
+                                &fb,
+                                &bus.format_recent_log(8),
+                                &sp_view,
+                                1,
+                                ctx_window,
+                                &self.cancel,
+                            )
+                            .await
+                        else {
+                            self.emit(AgentEvent::Interrupted {
+                                message: "Plan revision failed or was cancelled — aborted instead of running rejected plan.".to_string(),
+                            });
+                            return;
+                        };
+                        subtasks = revised.subtasks;
+                        self.emit(AgentEvent::PlanUpdated {
+                            reason: format!("Adapted to user feedback: {fb}"),
+                            subtasks: subtasks.clone(),
+                        });
+                        // Re-prompt user to approve the revised plan
+                        continue;
+                    }
+
+                    if let Some(edited) = resp.edited_subtasks.filter(|v| !v.is_empty()) {
+                        subtasks = edited;
+                        self.emit(AgentEvent::PlanUpdated {
+                            reason: "User edited plan steps.".to_string(),
+                            subtasks: subtasks.clone(),
+                        });
+                    } else if let Some(fb) = resp
+                        .feedback
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                    {
+                        let sp_view = self
+                            .runtime
+                            .scratchpad
+                            .lock()
+                            .expect("scratchpad mutex")
+                            .build_agent_view(profile.scratchpad_max_chars);
+                        if let Some(revised) = planner
+                            .replan(
+                                self.provider.as_ref(),
+                                effective_prompt,
+                                &snapshot,
+                                &[],
+                                &subtasks,
+                                "User added refinement instructions.",
+                                &fb,
+                                &bus.format_recent_log(8),
+                                &sp_view,
+                                1,
+                                ctx_window,
+                                &self.cancel,
+                            )
+                            .await
+                        {
+                            subtasks = revised.subtasks;
+                            self.emit(AgentEvent::PlanUpdated {
+                                reason: format!("Refined per user input: {fb}"),
+                                subtasks: subtasks.clone(),
+                            });
+                        }
+                    }
+                    break;
+                }
+            }
+
+            {
+                self.runtime
+                    .scratchpad
+                    .lock()
+                    .expect("scratchpad mutex")
+                    .load_or_init(effective_prompt, Some(&subtasks));
+            }
+            self.emit_scratchpad();
+        }
+
+        let active_goal_str = resumed_goal.as_deref().unwrap_or(effective_prompt);
 
         let mut task_map: BTreeMap<usize, Subtask> =
             subtasks.into_iter().map(|s| (s.id, s)).collect();
-        let mut completed_ids: HashSet<usize> = HashSet::new();
+        let mut completed_ids: HashSet<usize> = resumed_completed_ids;
         let mut failed_ids: HashSet<usize> = HashSet::new();
         let mut overall_solution = String::new();
         let max_replans = 4usize;
@@ -2093,26 +2719,45 @@ impl RunTaskContext {
             .any(|id| !completed_ids.contains(id) && !failed_ids.contains(id))
         {
             if self.cancel.is_cancelled() {
+                self.reset_running_on_interrupt();
                 self.emit(AgentEvent::Interrupted {
                     message: "Execution halted by user.".to_string(),
                 });
                 return;
             }
 
-            // Dynamic replanning on mid-run user redirection
+            // Refresh system prompt & routed on-demand tool groups for each subtask
+            let static_sys = self.build_static_system_prompt(AssistantMode::Deep);
+            let deep_groups = self.effective_tool_groups(AssistantMode::Deep);
+            let tools = tools_schema_with_groups(
+                ToolSubset::All,
+                self.cfg.web.enabled,
+                self.cfg.skills.enabled,
+                &deep_groups,
+            );
+
+            // Dynamic replanning on mid-run user redirection queued between subtasks
             let maybe_redirect = {
-                let mut guard = self
+                let mut q = self
                     .runtime
-                    .redirect_feedback
+                    .redirect_queue
                     .lock()
                     .expect("redirect mutex");
-                guard.take()
+                if q.is_empty() {
+                    None
+                } else {
+                    Some(q.drain(..).collect::<Vec<_>>().join("\n"))
+                }
             };
             if let Some(fb) = maybe_redirect
                 && replan_count < max_replans
             {
                 replan_count += 1;
                 let next_id = task_map.keys().copied().max().unwrap_or(0) + 1;
+                self.emit(AgentEvent::UserSteered {
+                    message: fb.clone(),
+                    timestamp: Utc::now().to_rfc3339(),
+                });
                 self.emit(bus.send(
                     "Human",
                     "PlannerAgent",
@@ -2125,6 +2770,11 @@ impl RunTaskContext {
                     .filter(|(id, _)| completed_ids.contains(id))
                     .map(|(_, st)| st.clone())
                     .collect();
+                let remaining_pending: Vec<Subtask> = task_map
+                    .iter()
+                    .filter(|(id, _)| !completed_ids.contains(id) && !failed_ids.contains(id))
+                    .map(|(_, st)| st.clone())
+                    .collect();
                 let sp_view = self
                     .runtime
                     .scratchpad
@@ -2134,14 +2784,16 @@ impl RunTaskContext {
                 if let Some(revised) = planner
                     .replan(
                         self.provider.as_ref(),
-                        effective_prompt,
+                        active_goal_str,
                         &self.snapshot_workspace(),
                         &completed,
+                        &remaining_pending,
                         "User requested mid-run redirection.",
                         &fb,
                         &bus.format_recent_log(8),
                         &sp_view,
                         next_id,
+                        ctx_window,
                         &self.cancel,
                     )
                     .await
@@ -2206,6 +2858,7 @@ impl RunTaskContext {
                             effective_prompt,
                             &self.snapshot_workspace(),
                             &completed,
+                            &pending,
                             &format!(
                                 "Subtasks {failed_sorted:?} failed, blocking remaining dependencies."
                             ),
@@ -2213,6 +2866,7 @@ impl RunTaskContext {
                             &bus.format_recent_log(8),
                             &sp_view,
                             next_id,
+                            ctx_window,
                             &self.cancel,
                         )
                         .await
@@ -2277,6 +2931,8 @@ impl RunTaskContext {
             // ── Pure Unbounded Executor <-> Critic Retry Loop (Deep Mode: Critic ALWAYS ON) ──
             let mut attempt = 0usize;
             let mut rejection_log: Vec<String> = Vec::new();
+            let mut prior_attempt_context: Option<String> = None;
+            let mut step_steers: Vec<String> = Vec::new();
             let mut succeeded = false;
             let mut replanned_this_step = false;
             let mut step_response = String::new();
@@ -2285,18 +2941,19 @@ impl RunTaskContext {
 
             loop {
                 if self.cancel.is_cancelled() {
+                    self.reset_running_on_interrupt();
                     self.emit(AgentEvent::Interrupted {
                         message: "Execution halted by user.".to_string(),
                     });
                     return;
                 }
-                // Honor mid-run user redirection / HITL rejection feedback immediately instead of looping blindly
-                if self
+                // Honor mid-run user redirection feedback queued before retry
+                if !self
                     .runtime
-                    .redirect_feedback
+                    .redirect_queue
                     .lock()
                     .expect("redirect mutex")
-                    .is_some()
+                    .is_empty()
                     && replan_count < max_replans
                 {
                     replanned_this_step = true;
@@ -2329,6 +2986,7 @@ impl RunTaskContext {
                     tools: tools.clone(),
                     offload_dir: Some(self.obs_dir.clone()),
                     observation_offload_bytes: self.cfg.agents.observation_offload_bytes,
+                    redirect_queue: Some(self.runtime.redirect_queue.clone()),
                 };
 
                 let report = executor
@@ -2340,6 +2998,7 @@ impl RunTaskContext {
                         &subtask,
                         &prior_evidence,
                         &prior_conv,
+                        prior_attempt_context.as_deref(),
                         &retry_guidance,
                         opts,
                         &self.event_tx,
@@ -2353,15 +3012,24 @@ impl RunTaskContext {
                     return;
                 }
                 if self.cancel.is_cancelled() || report.interrupted {
+                    self.reset_running_on_interrupt();
                     self.emit(AgentEvent::Interrupted {
                         message: "Execution halted by user.".to_string(),
                     });
                     return;
                 }
 
-                if !report.last_response.is_empty() {
-                    overall_solution = report.last_response.clone();
-                    step_response = report.last_response.clone();
+                for s in &report.user_steers {
+                    if !step_steers.contains(s) {
+                        step_steers.push(s.clone());
+                    }
+                }
+
+                let deliverable = report.deliverable_response();
+                if !deliverable.is_empty() {
+                    overall_solution = deliverable.clone();
+                    step_response = deliverable.clone();
+                    *self.final_reply.lock().expect("final reply mutex") = overall_solution.clone();
                 }
                 step_masked += report.masked_observations;
                 if !report.evidence_snippets.is_empty() {
@@ -2385,12 +3053,14 @@ impl RunTaskContext {
                     None,
                 ));
 
+                let critic_ctx = self.build_critic_context(&step_steers);
                 let verdict = match critic
                     .evaluate_stream(
                         self.provider.as_ref(),
                         &subtask,
                         &report,
-                        effective_prompt,
+                        active_goal_str,
+                        &critic_ctx,
                         ctx_window,
                         &self.cancel,
                         |name, args, _tc| {
@@ -2458,6 +3128,11 @@ impl RunTaskContext {
                         .filter(|(id, _)| completed_ids.contains(id))
                         .map(|(_, st)| st.clone())
                         .collect();
+                    let remaining_pending: Vec<Subtask> = task_map
+                        .iter()
+                        .filter(|(id, _)| !completed_ids.contains(id) && !failed_ids.contains(id))
+                        .map(|(_, st)| st.clone())
+                        .collect();
                     let sp_view = self
                         .runtime
                         .scratchpad
@@ -2475,6 +3150,7 @@ impl RunTaskContext {
                             effective_prompt,
                             &self.snapshot_workspace(),
                             &completed,
+                            &remaining_pending,
                             &format!(
                                 "Subtask [{sid}] '{}' failed: {}",
                                 subtask.title, verdict.reason
@@ -2483,6 +3159,7 @@ impl RunTaskContext {
                             &bus.format_recent_log(8),
                             &sp_view,
                             next_id,
+                            ctx_window,
                             &self.cancel,
                         )
                         .await
@@ -2505,6 +3182,8 @@ impl RunTaskContext {
                     }
                 }
 
+                prior_attempt_context =
+                    build_prior_attempt_context(&deliverable, &report.evidence_snippets);
                 let guidance_summary = if verdict.next_action.is_empty() {
                     verdict.reason.clone()
                 } else {
@@ -2549,13 +3228,22 @@ impl RunTaskContext {
                 completed_ids.insert(sid);
                 self.emit_scratchpad();
 
-                // Post-subtask Rolling Summary & Continuity Ledger compaction + SQLite checkpoint
+                // Post-subtask Rolling Summary & Continuity Ledger compaction + Post-Compaction Router + SQLite checkpoint
                 self.run_compactor(
                     &format!("Subtask [{sid}] {}", subtask.title),
                     &subtask.scope,
                     &step_response,
                     &step_evidence,
                     step_masked,
+                )
+                .await;
+                self.run_capability_router(
+                    "post_compaction",
+                    &format!(
+                        "Completed [{sid}] {}. Original goal: {effective_prompt}",
+                        subtask.title
+                    ),
+                    &step_evidence,
                 )
                 .await;
                 self.checkpoint_working_memory(effective_prompt);
@@ -2672,6 +3360,15 @@ fn compute_diff_preview(name: &str, args: &Value, cfg: &AppConfig) -> Option<Dif
             let append = arg_bool(args, "append", false);
             preview_write_diff(&path, &content, append, &roots, &out_dir).ok()
         }
+        "edit_file" => {
+            let path = arg_str(args, &["path"]);
+            let target = arg_str(args, &["target"]);
+            let replacement = arg_str(args, &["replacement"]);
+            let replace_all = arg_bool(args, "replace_all", false);
+            preview_search_replace_diff(&path, &target, &replacement, replace_all, &roots)
+                .ok()
+                .flatten()
+        }
         "edit_file_lines" => {
             let path = arg_str(args, &["path"]);
             let start = arg_usize(args, "start_line", 1);
@@ -2692,6 +3389,10 @@ async fn dispatch_tool_impl(
     cfg: &AppConfig,
     profile: &ContextProfile,
     scratchpad: &Mutex<ScratchpadManager>,
+    session_history: &Mutex<SessionHistory>,
+    session_store: &SessionStore,
+    session_id: &str,
+    processes: &ProcessRegistry,
     memory_store: &MemoryStore,
     skills: &SkillRegistry,
     obs_dir: &Path,
@@ -2706,10 +3407,10 @@ async fn dispatch_tool_impl(
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| ".".to_string());
 
-    // Extra read-only roots for masked session observations & skill `references/`
+    // Extra read-only roots for masked session observations & ALL installed skill `references/` / `scripts/`
     let mut read_roots = roots.clone();
     read_roots.push(obs_dir.to_path_buf());
-    read_roots.extend(skills.skill_dirs());
+    read_roots.extend(skills.all_skill_dirs());
 
     let map_guard = |res: Result<Value, GuardError>| -> Value {
         match res {
@@ -2731,6 +3432,15 @@ async fn dispatch_tool_impl(
             };
             map_guard(list_dir(&path, &read_roots, limits.max_dir_entries))
         }
+        "list_tree" => {
+            let path = {
+                let p = arg_str(args, &["path"]);
+                if p.is_empty() { default_root_str } else { p }
+            };
+            let max_depth = arg_usize(args, "max_depth", 3);
+            let max_entries = arg_usize(args, "max_entries", 150);
+            map_guard(list_tree(&path, &read_roots, max_depth, max_entries))
+        }
         "find_similar_files" => {
             let query = arg_str(args, &["query"]);
             let root = {
@@ -2751,30 +3461,40 @@ async fn dispatch_tool_impl(
             } else {
                 Some(glob_str.as_str())
             };
+            let context_lines = arg_usize(args, "context_lines", 0);
             map_guard(search_in_files(
                 &query,
                 &root,
                 &roots,
                 glob_opt,
+                context_lines,
                 50,
                 limits.max_file_bytes.min(16_000),
             ))
         }
         "read_file" => {
             let path = arg_str(args, &["path"]);
-            map_guard(read_file(&path, &read_roots, limits.max_file_bytes))
+            let include_ln = arg_bool(args, "include_line_numbers", true);
+            map_guard(read_file_with_options(
+                &path,
+                &read_roots,
+                limits.max_file_bytes,
+                include_ln,
+            ))
         }
         "read_file_lines" => {
             let path = arg_str(args, &["path"]);
             let start = arg_usize(args, "start_line", 1);
             let end = arg_usize(args, "end_line", start.saturating_add(99));
-            map_guard(read_file_lines(
+            let include_ln = arg_bool(args, "include_line_numbers", true);
+            map_guard(read_file_lines_with_options(
                 &path,
                 &read_roots,
                 start,
                 end,
                 limits.max_read_lines,
                 limits.max_file_bytes,
+                include_ln,
             ))
         }
         "stat_file" => {
@@ -2796,12 +3516,12 @@ async fn dispatch_tool_impl(
             }
             val
         }
-        "edit_file_lines" => {
+        "edit_file" => {
             let path = arg_str(args, &["path"]);
-            let start = arg_usize(args, "start_line", 1);
-            let end = arg_usize(args, "end_line", start);
-            let new_text = arg_str(args, &["new_text"]);
-            let val = map_guard(edit_file_lines(&path, start, end, &new_text, &roots, true));
+            let target = arg_str(args, &["target"]);
+            let replacement = arg_str(args, &["replacement"]);
+            let replace_all = arg_bool(args, "replace_all", false);
+            let val = map_guard(edit_file(&path, &target, &replacement, replace_all, &roots));
             if val.get("ok").and_then(Value::as_bool).unwrap_or(false)
                 && let Some(edited) = val.get("path").and_then(Value::as_str)
             {
@@ -2812,21 +3532,193 @@ async fn dispatch_tool_impl(
             }
             val
         }
+        "edit_file_lines" => {
+            let path = arg_str(args, &["path"]);
+            let start = arg_usize(args, "start_line", 1);
+            let end = arg_usize(args, "end_line", start);
+            let new_text = arg_str(args, &["new_text"]);
+            let val = map_guard(edit_file_lines(
+                &path,
+                start,
+                end,
+                &new_text,
+                &roots,
+                cfg.agents.create_edit_backups,
+            ));
+            if val.get("ok").and_then(Value::as_bool).unwrap_or(false)
+                && let Some(edited) = val.get("path").and_then(Value::as_str)
+            {
+                scratchpad
+                    .lock()
+                    .expect("scratchpad mutex")
+                    .add_file(Path::new(edited));
+            }
+            val
+        }
+        "move_file" => {
+            let from = arg_str(args, &["from", "src"]);
+            let to = arg_str(args, &["to", "dst"]);
+            map_guard(move_file(&from, &to, &roots))
+        }
+        "copy_file" => {
+            let from = arg_str(args, &["from", "src"]);
+            let to = arg_str(args, &["to", "dst"]);
+            map_guard(copy_file(&from, &to, &roots))
+        }
+        "delete_file" => {
+            let path = arg_str(args, &["path"]);
+            let recursive = arg_bool(args, "recursive", false);
+            map_guard(delete_file(&path, recursive, &roots))
+        }
+        "make_dir" => {
+            let path = arg_str(args, &["path"]);
+            map_guard(make_dir(&path, &roots))
+        }
         "run_command" => {
             let cmd = arg_str(args, &["cmd"]);
-            let cwd = roots
+            let cwd_arg = arg_str(args, &["cwd"]);
+            let shell_arg = arg_str(args, &["shell"]);
+            let default_cwd = roots
                 .first()
                 .cloned()
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-            run_command(
+            let target_cwd = if !cwd_arg.trim().is_empty() {
+                match guard_path(cwd_arg.trim(), &roots) {
+                    Ok(p) if p.is_dir() => p,
+                    Ok(_) => {
+                        return json!({"ok": false, "error": format!("cwd is not a directory: {cwd_arg}")});
+                    }
+                    Err(err) => return map_guard(Err(err)),
+                }
+            } else {
+                default_cwd
+            };
+            let shell_opt = if shell_arg.trim().is_empty() {
+                None
+            } else {
+                Some(shell_arg.as_str())
+            };
+            run_command_with_shell(
                 &cmd,
-                &cwd,
+                &target_cwd,
+                shell_opt,
                 &cfg.workspace.blocked_commands,
                 cfg.workspace.command_timeout_secs,
                 limits.max_command_output_chars,
                 cancel,
             )
             .await
+        }
+        "run_skill_script" => {
+            if !cfg.skills.enabled {
+                return json!({"ok": false, "error": "Local skills are currently disabled."});
+            }
+            let skill_name = arg_str(args, &["skill_name", "skill"]);
+            let script = arg_str(args, &["script"]);
+            let cwd_arg = arg_str(args, &["cwd"]);
+            let script_args: Vec<String> = args
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(String::from).or_else(|| Some(v.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let default_cwd = roots
+                .first()
+                .cloned()
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            let cwd_opt = if cwd_arg.trim().is_empty() {
+                None
+            } else {
+                Some(cwd_arg.as_str())
+            };
+            run_skill_script(
+                skills,
+                &skill_name,
+                &script,
+                &script_args,
+                cwd_opt,
+                &default_cwd,
+                &roots,
+                cfg.workspace.command_timeout_secs,
+                limits.max_command_output_chars,
+                cancel,
+            )
+            .await
+        }
+        "start_process" => {
+            let cmd = arg_str(args, &["cmd"]);
+            let cwd_arg = arg_str(args, &["cwd"]);
+            let shell_arg = arg_str(args, &["shell"]);
+            let default_cwd = roots
+                .first()
+                .cloned()
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            processes
+                .start_process(
+                    &cmd,
+                    if cwd_arg.trim().is_empty() { None } else { Some(cwd_arg.as_str()) },
+                    if shell_arg.trim().is_empty() { None } else { Some(shell_arg.as_str()) },
+                    &default_cwd,
+                    &roots,
+                    &cfg.workspace.blocked_commands,
+                )
+                .await
+        }
+        "read_process_output" => {
+            let pid = arg_str(args, &["process_id"]);
+            let max_chars = arg_usize(args, "max_chars", 4_000);
+            processes.read_process_output(&pid, max_chars)
+        }
+        "stop_process" => {
+            let pid = arg_str(args, &["process_id"]);
+            processes.stop_process(&pid)
+        }
+        "http_request" => {
+            let method = arg_str(args, &["method"]);
+            let url = arg_str(args, &["url"]);
+            let body_str = arg_str(args, &["body"]);
+            let timeout = arg_usize(args, "timeout_secs", 15) as u64;
+            let headers_map: Option<BTreeMap<String, String>> = args
+                .get("headers")
+                .and_then(Value::as_object)
+                .map(|obj| {
+                    obj.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                });
+            http_request(
+                &method,
+                &url,
+                headers_map.as_ref(),
+                if body_str.is_empty() { None } else { Some(body_str.as_str()) },
+                timeout,
+                limits.max_file_bytes.min(16_000),
+                cancel,
+            )
+            .await
+        }
+        "diff_files" => {
+            let path_a = arg_str(args, &["path_a"]);
+            let path_b = arg_str(args, &["path_b"]);
+            map_guard(diff_files(&path_a, &path_b, &read_roots))
+        }
+        "read_document" => {
+            let path = arg_str(args, &["path"]);
+            let max_chars = arg_usize(args, "max_chars", 12_000);
+            map_guard(read_document(&path, &read_roots, max_chars))
+        }
+        "download_file" => {
+            let url = arg_str(args, &["url"]);
+            let path = arg_str(args, &["path"]);
+            map_guard(download_file(&url, &path, &roots, cancel).await)
+        }
+        "clipboard_read" => clipboard_read().await,
+        "clipboard_write" => {
+            let text = arg_str(args, &["text"]);
+            clipboard_write(&text).await
         }
         "alert_user" => {
             let raw_title = arg_str(args, &["title"]);
@@ -2847,9 +3739,112 @@ async fn dispatch_tool_impl(
             }
             json!({"ok": true, "title": title, "message": message})
         }
+        "read_scratchpad" => {
+            let section = arg_str(args, &["section"]);
+            let sec_low = section.trim().to_ascii_lowercase();
+            let snap = scratchpad.lock().expect("scratchpad mutex").snapshot();
+            match sec_low.as_str() {
+                "" | "all" => json!({
+                    "ok": true,
+                    "section": "all",
+                    "scratchpad": snap,
+                }),
+                "goal" => json!({"ok": true, "section": "goal", "goal": snap.goal}),
+                "pinned_facts" => json!({"ok": true, "section": "pinned_facts", "pinned_facts": snap.pinned_facts}),
+                "rolling_summary" => json!({"ok": true, "section": "rolling_summary", "rolling_summary": snap.rolling_summary}),
+                "continuity_ledger" => json!({"ok": true, "section": "continuity_ledger", "continuity_ledger": snap.continuity_ledger}),
+                "plan" => json!({"ok": true, "section": "plan", "plan": snap.plan}),
+                "files" => json!({"ok": true, "section": "files", "files": snap.files}),
+                "discoveries" => json!({"ok": true, "section": "discoveries", "discoveries": snap.discoveries}),
+                "notes" => json!({"ok": true, "section": "notes", "notes": snap.notes}),
+                "evidence" => json!({"ok": true, "section": "evidence", "evidence": snap.evidence}),
+                "user_prompts" => json!({"ok": true, "section": "user_prompts", "user_prompts": snap.user_prompts}),
+                other => json!({
+                    "ok": false,
+                    "error": format!("Unknown scratchpad section '{other}'. Valid: all, goal, pinned_facts, rolling_summary, continuity_ledger, plan, files, discoveries, notes, evidence, user_prompts."),
+                }),
+            }
+        }
+        "read_history" => {
+            let last_n = arg_usize(args, "last_n", 8).clamp(1, 30);
+            let query = arg_str(args, &["query"]);
+            let q_low = query.trim().to_ascii_lowercase();
+            let include_tools = arg_bool(args, "include_tools", false);
+
+            let msgs: Vec<Value> = {
+                let hist = session_history.lock().expect("session history mutex");
+                let iter = hist.messages.iter().enumerate();
+                let mut matched: Vec<Value> = iter
+                    .filter(|(_, m)| {
+                        q_low.is_empty() || m.content.to_ascii_lowercase().contains(&q_low)
+                    })
+                    .map(|(idx, m)| {
+                        let role = match m.role {
+                            crate::types::Role::User => "user",
+                            crate::types::Role::Assistant => "assistant",
+                            crate::types::Role::System => "system",
+                            crate::types::Role::Tool => "tool",
+                        };
+                        let content: String = m.content.chars().take(2_500).collect();
+                        json!({
+                            "index": idx + 1,
+                            "role": role,
+                            "content": content,
+                            "truncated": m.content.chars().count() > 2_500,
+                        })
+                    })
+                    .collect();
+                if matched.len() > last_n {
+                    matched = matched.split_off(matched.len() - last_n);
+                }
+                matched
+            };
+
+            let mut out = json!({
+                "ok": true,
+                "count": msgs.len(),
+                "messages": msgs,
+            });
+
+            if include_tools {
+                let stored_events = session_store
+                    .get_session(session_id)
+                    .ok()
+                    .flatten()
+                    .map(|r| r.timeline_events)
+                    .unwrap_or_default();
+                let mut highlights: Vec<Value> = stored_events
+                    .into_iter()
+                    .filter(|ev| {
+                        let t = ev.get("type").and_then(Value::as_str).unwrap_or("");
+                        matches!(
+                            t,
+                            "run_start"
+                                | "plan_created"
+                                | "plan_updated"
+                                | "tool_executing"
+                                | "tool_result"
+                                | "subtask_evaluated"
+                                | "user_steered"
+                                | "ask_user"
+                                | "hitl_resolved"
+                                | "capabilities_routed"
+                        )
+                    })
+                    .filter(|ev| {
+                        q_low.is_empty() || ev.to_string().to_ascii_lowercase().contains(&q_low)
+                    })
+                    .collect();
+                if highlights.len() > last_n * 2 {
+                    highlights = highlights.split_off(highlights.len() - last_n * 2);
+                }
+                out["timeline_highlights"] = json!(highlights);
+            }
+            out
+        }
         "update_scratchpad" => {
             let ledger = arg_str(args, &["continuity_ledger"]);
-            let replace_ledger = arg_bool(args, "replace_ledger", false);
+            let replace_ledger = arg_bool(args, "replace_ledger", true);
             let pinned = arg_str(args, &["pinned_facts"]);
             let disc = arg_str(args, &["key_discoveries"]);
             let note = arg_str(args, &["notes"]);
@@ -2909,5 +3904,279 @@ async fn dispatch_tool_impl(
             skills.search_skills_tool(&query)
         }
         _ => json!({"ok": false, "error": format!("Unknown tool: {name}")}),
+    }
+}
+
+const MAX_STORED_TIMELINE_EVENTS: usize = 600;
+const MAX_STORED_TOOL_RESULT_CHARS: usize = 4_000;
+
+/// Build a bounded summary of the previous attempt's draft & tool evidence so Critic retries
+/// can refine existing work instead of re-running searches or drafting from scratch.
+fn build_prior_attempt_context(draft: &str, evidence: &[String]) -> Option<String> {
+    let mut parts = Vec::new();
+    if !evidence.is_empty() {
+        let start = evidence.len().saturating_sub(8);
+        let ev_lines = evidence[start..]
+            .iter()
+            .map(|e| format!("- {e}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        parts.push(format!("Tools already executed in previous attempt:\n{ev_lines}"));
+    }
+    if !draft.trim().is_empty() {
+        let clipped = clip_head_and_tail(draft.trim(), 3_600);
+        parts.push(format!("Previous draft response:\n{clipped}"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n\n"))
+    }
+}
+
+/// Detect concise continuation prompts like `"Continue"`, `"Resume"`, `"Keep going"`, `"Proceed"`.
+pub fn is_continuation_prompt(raw: &str) -> bool {
+    let cleaned: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || c.is_whitespace())
+        .collect();
+    let norm = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    matches!(
+        norm.as_str(),
+        "continue"
+            | "resume"
+            | "proceed"
+            | "keep going"
+            | "go on"
+            | "carry on"
+            | "continue please"
+            | "resume please"
+            | "please continue"
+            | "please resume"
+            | "continue working"
+            | "resume working"
+            | "go ahead"
+    )
+}
+
+/// Detect whether the user's AskUser response confirms resuming as-is (vs. supplying corrections).
+pub fn is_resume_confirmation(raw: &str) -> bool {
+    let norm: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || c.is_whitespace())
+        .collect();
+    let norm = norm.split_whitespace().collect::<Vec<_>>().join(" ");
+    if norm.is_empty() || norm.starts_with("use your best judgment") {
+        return true;
+    }
+    matches!(
+        norm.as_str(),
+        "y"
+            | "yes"
+            | "ok"
+            | "okay"
+            | "sure"
+            | "go"
+            | "continue"
+            | "resume"
+            | "proceed"
+            | "approved"
+            | "approve"
+            | "looks good"
+            | "all good"
+            | "correct"
+            | "yes continue"
+            | "yes proceed"
+            | "yes resume"
+            | "go ahead"
+    )
+}
+
+/// Coalesce and bound persistable `AgentEvent`s for SQLite `timeline_json` replay.
+pub fn record_persistable_timeline_event(buf: &mut Vec<Value>, ev: &AgentEvent) {
+    match ev {
+        // High-frequency ephemeral telemetry excluded from persistent timeline
+        AgentEvent::Status { .. }
+        | AgentEvent::UsageMetrics { .. }
+        | AgentEvent::ScratchpadUpdated { .. }
+        | AgentEvent::TurnStart { .. }
+        | AgentEvent::Complete { .. }
+        | AgentEvent::AgentMessage { .. } => return,
+        // `AskUser` + `hitl_resolved` already represent Q&A cleanly without a duplicate tool card
+        AgentEvent::ToolResult { name, .. } if name == "ask_user" => return,
+        AgentEvent::Token { content } => {
+            if let Some(last) = buf.last_mut()
+                && last.get("type").and_then(Value::as_str) == Some("token")
+                && let Some(prev) = last.get("content").and_then(Value::as_str)
+            {
+                let mut merged = prev.to_string();
+                merged.push_str(content);
+                last["content"] = json!(merged);
+                return;
+            }
+            buf.push(json!({"type": "token", "content": content}));
+            return;
+        }
+        AgentEvent::Thinking { content } => {
+            if let Some(last) = buf.last_mut()
+                && last.get("type").and_then(Value::as_str) == Some("thinking")
+                && let Some(prev) = last.get("content").and_then(Value::as_str)
+            {
+                let mut merged = prev.to_string();
+                merged.push_str(content);
+                last["content"] = json!(merged);
+                return;
+            }
+            buf.push(json!({"type": "thinking", "content": content}));
+            return;
+        }
+        AgentEvent::ToolResult { name, ok, result } => {
+            let raw_str = result.to_string();
+            let capped_result = if raw_str.chars().count() > MAX_STORED_TOOL_RESULT_CHARS {
+                let preview: String = raw_str.chars().take(MAX_STORED_TOOL_RESULT_CHARS).collect();
+                json!({
+                    "ok": ok,
+                    "truncated_preview": preview,
+                })
+            } else {
+                result.clone()
+            };
+            buf.push(json!({
+                "type": "tool_result",
+                "name": name,
+                "ok": ok,
+                "result": capped_result,
+            }));
+            return;
+        }
+        _ => {}
+    }
+
+    if let Ok(val) = serde_json::to_value(ev) {
+        buf.push(val);
+    }
+}
+
+/// Persist history, coalesced rich timeline events, scratchpad, and overrides to SQLite.
+/// Safe to call mid-run (incremental checkpoint) and unconditionally after Stop/Error/Complete!
+#[allow(clippy::too_many_arguments)]
+fn flush_session_state(
+    rt: &SessionRuntime,
+    session_store: &SessionStore,
+    session_id: &str,
+    project_root: &str,
+    user_prompt: &str,
+    final_reply: &Mutex<String>,
+    history_recorded: &AtomicBool,
+    base_timeline: &[Value],
+    run_timeline: &Mutex<Vec<Value>>,
+    is_final_flush: bool,
+) {
+    let _plock = rt.persist_lock.lock().expect("persist lock");
+    if rt.deleted.load(Ordering::SeqCst) {
+        return;
+    }
+
+    let reply_str = final_reply.lock().expect("final reply mutex").clone();
+    let messages_snapshot = {
+        let mut hist = rt.history.lock().expect("session history mutex");
+        if is_final_flush && !user_prompt.trim().is_empty() {
+            if !history_recorded.swap(true, Ordering::SeqCst) {
+                let effective_reply = if reply_str.trim().is_empty() {
+                    "(run stopped before final reply)".to_string()
+                } else {
+                    reply_str.clone()
+                };
+                hist.record_turn(user_prompt, &effective_reply);
+            } else if !reply_str.trim().is_empty() {
+                let max_chars = hist.max_assistant_chars;
+                if let Some(last) = hist.messages.last_mut()
+                    && last.role == crate::types::Role::Assistant
+                {
+                    let capped: String = reply_str.trim().chars().take(max_chars).collect();
+                    last.content = capped;
+                }
+            }
+        }
+        hist.messages.clone()
+    };
+
+    let sp_snap = rt.scratchpad.lock().expect("scratchpad mutex").snapshot();
+    let ov_snap = rt.overrides.read().expect("overrides rwlock").clone();
+
+    let mut combined_tl = base_timeline.to_vec();
+    {
+        let rt_events = run_timeline.lock().expect("run timeline mutex");
+        combined_tl.extend(rt_events.iter().cloned());
+    }
+    if combined_tl.len() > MAX_STORED_TIMELINE_EVENTS {
+        let keep_from = combined_tl.len() - MAX_STORED_TIMELINE_EVENTS;
+        combined_tl = combined_tl.split_off(keep_from);
+    }
+
+    let _ = session_store.save_session_full(
+        session_id,
+        project_root,
+        Some(user_prompt),
+        &messages_snapshot,
+        &combined_tl,
+        Some(&sp_snap),
+        Some(&ov_snap),
+    );
+}
+
+#[cfg(test)]
+mod v161_tests {
+    use super::*;
+
+    #[test]
+    fn continuation_and_confirmation_helpers_work() {
+        assert!(is_continuation_prompt("Continue"));
+        assert!(is_continuation_prompt("  resume please! "));
+        assert!(is_continuation_prompt("keep going"));
+        assert!(!is_continuation_prompt("continue building the login page with OAuth"));
+
+        assert!(is_resume_confirmation("yes"));
+        assert!(is_resume_confirmation("Continue"));
+        assert!(is_resume_confirmation("Use your best judgment and choose the most sensible default."));
+        assert!(!is_resume_confirmation("Skip Docker and focus only on React frontend"));
+    }
+
+    #[test]
+    fn timeline_recorder_coalesces_tokens_and_thinking_and_caps_tools() {
+        let mut buf = Vec::new();
+        record_persistable_timeline_event(&mut buf, &AgentEvent::Thinking { content: "A".into() });
+        record_persistable_timeline_event(&mut buf, &AgentEvent::Thinking { content: "B".into() });
+        record_persistable_timeline_event(&mut buf, &AgentEvent::Token { content: "Hi ".into() });
+        record_persistable_timeline_event(&mut buf, &AgentEvent::Token { content: "there".into() });
+        record_persistable_timeline_event(&mut buf, &AgentEvent::Status { message: "noise".into() });
+        record_persistable_timeline_event(
+            &mut buf,
+            &AgentEvent::ToolResult {
+                name: "ask_user".into(),
+                ok: true,
+                result: json!({"ok": true}),
+            },
+        );
+        record_persistable_timeline_event(
+            &mut buf,
+            &AgentEvent::ToolResult {
+                name: "read_file".into(),
+                ok: true,
+                result: json!({"content": "x".repeat(10_000)}),
+            },
+        );
+
+        assert_eq!(buf.len(), 3);
+        assert_eq!(buf[0]["type"], "thinking");
+        assert_eq!(buf[0]["content"], "AB");
+        assert_eq!(buf[1]["type"], "token");
+        assert_eq!(buf[1]["content"], "Hi there");
+        assert_eq!(buf[2]["type"], "tool_result");
+        assert!(buf[2]["result"]["truncated_preview"].is_string());
     }
 }

@@ -436,8 +436,8 @@ function AskUserCard({
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
-  async function submit() {
-    const clean = answer.trim();
+  async function submit(override?: string) {
+    const clean = (override ?? answer).trim();
     if (!clean) return;
     setBusy(true);
     setErr(null);
@@ -456,7 +456,9 @@ function AskUserCard({
         <HelpCircle className="w-4 h-4 shrink-0" />
         <span>Agent Question</span>
       </div>
-      <p className="mt-2 text-sm text-slate-800 dark:text-slate-100">{item.question}</p>
+      <div className="mt-2 text-sm text-slate-800 dark:text-slate-100 whitespace-pre-wrap leading-relaxed">
+        {item.question}
+      </div>
 
       {item.status === 'pending' ? (
         <div className="mt-3 space-y-2">
@@ -472,14 +474,25 @@ function AskUserCard({
               onKeyDown={(e) => {
                 if (e.key === 'Enter') submit();
               }}
-              placeholder="Type your answer..."
+              placeholder="Type your answer (or confirm / add corrections)..."
               className="flex-1 px-3 py-2.5 rounded-xl bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500/50"
             />
             <button
               type="button"
+              disabled={busy}
+              onClick={() =>
+                submit('Use your best judgment and choose the most sensible default.')
+              }
+              className="min-h-11 px-3 rounded-xl border border-sky-500/40 bg-sky-500/10 hover:bg-sky-500/20 disabled:opacity-50 text-sky-700 dark:text-sky-200 text-xs font-medium cursor-pointer shrink-0"
+              title="Let the agent pick the best default and proceed"
+            >
+              You decide
+            </button>
+            <button
+              type="button"
               disabled={busy || !answer.trim()}
-              onClick={submit}
-              className="min-h-11 px-4 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+              onClick={() => submit()}
+              className="min-h-11 px-4 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
             >
               <Send className="w-3.5 h-3.5" />
               Send Answer
@@ -489,6 +502,90 @@ function AskUserCard({
       ) : (
         <div className="mt-2 text-xs text-emerald-500 dark:text-emerald-400">
           Answered: {item.answer}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function CapabilitiesRoutedCard({
+  item,
+}: {
+  item: Extract<TimelineItem, { kind: 'capabilities_routed' }>;
+}) {
+  const [open, setOpen] = useState(false);
+  const phaseLabel =
+    item.phase === 'post_compaction' ? 'Post-Compaction Router' : 'Capability Router';
+  return (
+    <div className="rounded-xl border border-indigo-500/25 bg-indigo-500/5 px-3 py-2 text-xs">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="w-full flex items-center justify-between gap-2 text-left cursor-pointer"
+      >
+        <div className="flex items-center gap-2 min-w-0 flex-wrap">
+          <Sparkles className="w-3.5 h-3.5 text-indigo-500 dark:text-indigo-400 shrink-0" />
+          <span className="font-semibold text-indigo-700 dark:text-indigo-300">{phaseLabel}</span>
+          <span className="text-slate-600 dark:text-slate-300 truncate">
+            {item.activeSkills.length > 0
+              ? `${item.activeSkills.length} skill(s)`
+              : 'core skills'}
+            {item.injectedSkills.length > 0
+              ? ` · injected: ${item.injectedSkills.join(', ')}`
+              : ''}
+            {item.activeToolGroups.length > 0
+              ? ` · tools: ${item.activeToolGroups.join(', ')}`
+              : ''}
+          </span>
+        </div>
+        <ChevronDown
+          className={`w-3.5 h-3.5 text-slate-400 shrink-0 transition-transform ${
+            open ? 'rotate-180' : ''
+          }`}
+        />
+      </button>
+      {open && (
+        <div className="mt-2 pt-2 border-t border-indigo-500/15 space-y-1.5 text-[11px] text-slate-600 dark:text-slate-300">
+          {item.reasoning && <p>{item.reasoning}</p>}
+          {item.activeSkills.length > 0 && (
+            <div className="flex flex-wrap gap-1 items-center">
+              <span className="text-slate-400">Active skills:</span>
+              {item.activeSkills.map((sk) => (
+                <span
+                  key={sk}
+                  className={`px-1.5 py-0.5 rounded font-mono text-[10px] ${
+                    item.injectedSkills.includes(sk)
+                      ? 'bg-indigo-500/20 text-indigo-700 dark:text-indigo-200 font-semibold'
+                      : 'bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                  }`}
+                >
+                  {sk}
+                  {item.injectedSkills.includes(sk) ? ' ★' : ''}
+                </span>
+              ))}
+            </div>
+          )}
+          {item.activeToolGroups.length > 0 && (
+            <div className="flex flex-wrap gap-1 items-center">
+              <span className="text-slate-400">On-demand tools:</span>
+              {item.activeToolGroups.map((g) => (
+                <span
+                  key={g}
+                  className="px-1.5 py-0.5 rounded bg-teal-500/15 text-teal-700 dark:text-teal-300 font-mono text-[10px]"
+                >
+                  {g}
+                </span>
+              ))}
+            </div>
+          )}
+          {item.missingSuggestions.length > 0 && (
+            <div className="text-amber-600 dark:text-amber-300">
+              Suggested missing skill:{' '}
+              <span className="font-mono font-semibold">
+                {item.missingSuggestions.map((s) => s.suggested_name).join(', ')}
+              </span>
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -606,6 +703,17 @@ export function TimelineCard({ item, showThinking, onRespondHitl }: TimelineCard
     case 'ask_user':
       return <AskUserCard item={item} onRespond={onRespondHitl} />;
 
+    case 'user_steered':
+      return (
+        <div className="rounded-xl border border-sky-500/35 bg-sky-500/10 px-3.5 py-2 text-xs text-sky-800 dark:text-sky-200 flex items-start gap-2">
+          <Send className="w-3.5 h-3.5 shrink-0 mt-0.5 text-sky-500" />
+          <div className="min-w-0">
+            <span className="font-semibold">Live Steer delivered:</span>{' '}
+            <span className="whitespace-pre-wrap break-words">{item.message}</span>
+          </div>
+        </div>
+      );
+
     case 'critic':
       return (
         <div
@@ -655,6 +763,9 @@ export function TimelineCard({ item, showThinking, onRespondHitl }: TimelineCard
           </span>
         </div>
       );
+
+    case 'capabilities_routed':
+      return <CapabilitiesRoutedCard item={item} />;
 
     case 'notification':
       return (

@@ -236,12 +236,14 @@ pub fn find_similar_files(
     }))
 }
 
-/// Ripgrep-style bounded workspace content search (F1).
+/// Ripgrep-style bounded workspace content search (F1), with optional ±context lines.
+#[allow(clippy::too_many_arguments)]
 pub fn search_in_files(
     query: &str,
     root: &str,
     roots: &[PathBuf],
     file_glob: Option<&str>,
+    context_lines: usize,
     max_matches: usize,
     max_bytes: usize,
 ) -> Result<Value, GuardError> {
@@ -253,6 +255,7 @@ pub fn search_in_files(
     if trimmed.is_empty() {
         return Ok(json!({"ok": false, "error": "Search query cannot be empty"}));
     }
+    let ctx_n = context_lines.min(5);
 
     // Compile as case-insensitive regex, falling back cleanly to escaped literal if invalid regex.
     let re = match RegexBuilder::new(trimmed)
@@ -315,14 +318,27 @@ pub fn search_in_files(
             continue;
         }
         let text = String::from_utf8_lossy(&raw);
-        for (idx, line) in text.lines().enumerate() {
+        let all_lines: Vec<&str> = text.lines().collect();
+        for (idx, line) in all_lines.iter().enumerate() {
             if re.is_match(line) {
                 let snippet: String = line.trim().chars().take(240).collect();
-                let item = json!({
+                let mut item = json!({
                     "path": path.to_string_lossy(),
                     "line": idx + 1,
                     "text": snippet,
                 });
+                if ctx_n > 0 {
+                    let lo = idx.saturating_sub(ctx_n);
+                    let hi = (idx + ctx_n + 1).min(all_lines.len());
+                    let ctx_block: Vec<String> = (lo..hi)
+                        .map(|i| {
+                            let mark = if i == idx { ">" } else { " " };
+                            let t: String = all_lines[i].chars().take(200).collect();
+                            format!("{mark}{:>4} | {t}", i + 1)
+                        })
+                        .collect();
+                    item["context"] = json!(ctx_block.join("\n"));
+                }
                 let item_bytes = item.to_string().len();
                 if !matches.is_empty() && used_bytes + item_bytes > max_bytes {
                     truncated = true;
@@ -370,7 +386,27 @@ fn glob_to_regex(glob: &str) -> regex::Regex {
         .unwrap_or_else(|_| regex::Regex::new(".*").unwrap())
 }
 
+pub fn format_with_line_numbers(text: &str, start_line: usize) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(text.len() + 64);
+    for (line_no, segment) in (start_line..).zip(text.split_inclusive('\n')) {
+        out.push_str(&format!("{line_no:>4} | {segment}"));
+    }
+    out
+}
+
 pub fn read_file(path: &str, roots: &[PathBuf], max_bytes: usize) -> Result<Value, GuardError> {
+    read_file_with_options(path, roots, max_bytes, true)
+}
+
+pub fn read_file_with_options(
+    path: &str,
+    roots: &[PathBuf],
+    max_bytes: usize,
+    include_line_numbers: bool,
+) -> Result<Value, GuardError> {
     let p = guard_path(path, roots)?;
     if !p.exists() {
         return Ok(json!({"ok": false, "error": format!("File does not exist: {path}")}));
@@ -408,12 +444,24 @@ pub fn read_file(path: &str, roots: &[PathBuf], max_bytes: usize) -> Result<Valu
         }
     }
     let chunk = &raw[..cut];
-    let content = String::from_utf8_lossy(chunk).into_owned();
+    let raw_content = String::from_utf8_lossy(chunk).into_owned();
+    let total_lines = if raw_content.is_empty() {
+        0
+    } else {
+        raw_content.split_inclusive('\n').count()
+    };
+    let content = if include_line_numbers {
+        format_with_line_numbers(&raw_content, 1)
+    } else {
+        raw_content
+    };
 
     Ok(json!({
         "ok": true,
         "path": p.to_string_lossy(),
         "content": content,
+        "line_numbered": include_line_numbers,
+        "total_lines": total_lines,
         "truncated": truncated,
         "total_bytes": total_bytes.max(raw.len()),
         "returned_bytes": chunk.len(),
@@ -490,6 +538,19 @@ pub fn read_file_lines(
     max_lines: usize,
     max_bytes: usize,
 ) -> Result<Value, GuardError> {
+    read_file_lines_with_options(path, roots, start_line, end_line, max_lines, max_bytes, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn read_file_lines_with_options(
+    path: &str,
+    roots: &[PathBuf],
+    start_line: usize,
+    end_line: usize,
+    max_lines: usize,
+    max_bytes: usize,
+    include_line_numbers: bool,
+) -> Result<Value, GuardError> {
     let p = guard_path(path, roots)?;
     if !p.exists() {
         return Ok(json!({"ok": false, "error": format!("File does not exist: {path}")}));
@@ -543,7 +604,12 @@ pub fn read_file_lines(
             continue;
         }
 
-        let ln_str = String::from_utf8_lossy(&raw_line);
+        let ln_raw = String::from_utf8_lossy(&raw_line);
+        let ln_str = if include_line_numbers {
+            format!("{total_lines:>4} | {ln_raw}")
+        } else {
+            ln_raw.into_owned()
+        };
         if max_bytes > 0 {
             if content.len() + ln_str.len() > max_bytes && kept_count > 0 {
                 truncated = true;
@@ -580,6 +646,7 @@ pub fn read_file_lines(
         "start_line": start_line,
         "end_line": effective_end,
         "total_lines": total_lines,
+        "line_numbered": include_line_numbers,
         "content": content,
     });
     if truncated {
@@ -591,6 +658,192 @@ pub fn read_file_lines(
         ));
     }
     Ok(res)
+}
+
+/// Bounded recursive directory tree in a single tool call (skips `.git`, `node_modules`, `target`, etc.).
+pub fn list_tree(
+    path: &str,
+    roots: &[PathBuf],
+    max_depth: usize,
+    max_entries: usize,
+) -> Result<Value, GuardError> {
+    let p = guard_path(path, roots)?;
+    if !p.exists() {
+        return Ok(json!({"ok": false, "error": format!("Path does not exist: {path}")}));
+    }
+    if !p.is_dir() {
+        return Ok(json!({"ok": false, "error": format!("Not a directory: {path}")}));
+    }
+    let depth_cap = max_depth.clamp(1, 8);
+    let entry_cap = max_entries.clamp(1, 500);
+    let mut budget = entry_cap;
+    let nodes = build_tree_children(&p, &p, depth_cap, &mut budget);
+    let shown = entry_cap - budget;
+    let truncated = budget == 0;
+
+    fn render_nodes(nodes: &[TreeNode], prefix: &str, out: &mut Vec<String>) {
+        let len = nodes.len();
+        for (idx, n) in nodes.iter().enumerate() {
+            let is_last = idx + 1 == len;
+            let branch = if is_last { "└── " } else { "├── " };
+            let suffix = if n.is_dir {
+                "/".to_string()
+            } else if let Some(sz) = n.size_bytes {
+                format!(" ({sz} B)")
+            } else {
+                String::new()
+            };
+            out.push(format!("{prefix}{branch}{}{suffix}", n.name));
+            if !n.children.is_empty() {
+                let next_prefix = format!("{prefix}{}", if is_last { "    " } else { "│   " });
+                render_nodes(&n.children, &next_prefix, out);
+            }
+        }
+    }
+
+    let mut lines = vec![format!("{}/", p.to_string_lossy())];
+    render_nodes(&nodes, "", &mut lines);
+    if truncated {
+        lines.push(format!("... (truncated at {entry_cap} entries)"));
+    }
+
+    Ok(json!({
+        "ok": true,
+        "path": p.to_string_lossy(),
+        "shown_entries": shown,
+        "truncated": truncated,
+        "tree": lines.join("\n"),
+    }))
+}
+
+pub fn make_dir(path: &str, roots: &[PathBuf]) -> Result<Value, GuardError> {
+    let p = guard_path(path, roots)?;
+    if p.exists() && !p.is_dir() {
+        return Ok(json!({"ok": false, "error": format!("Path already exists as a file: {path}")}));
+    }
+    match std::fs::create_dir_all(&p) {
+        Ok(()) => Ok(json!({"ok": true, "path": p.to_string_lossy()})),
+        Err(err) => Ok(json!({"ok": false, "error": err.to_string()})),
+    }
+}
+
+pub fn move_file(from: &str, to: &str, roots: &[PathBuf]) -> Result<Value, GuardError> {
+    let src = guard_path(from, roots)?;
+    let dst = guard_path(to, roots)?;
+    if !src.exists() {
+        return Ok(json!({"ok": false, "error": format!("Source does not exist: {from}")}));
+    }
+    if let Some(parent) = dst.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match std::fs::rename(&src, &dst) {
+        Ok(()) => Ok(json!({
+            "ok": true,
+            "from": src.to_string_lossy(),
+            "to": dst.to_string_lossy(),
+        })),
+        Err(err) => Ok(json!({"ok": false, "error": err.to_string()})),
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<usize> {
+    std::fs::create_dir_all(dst)?;
+    let mut count = 0usize;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
+        let target = dst.join(entry.file_name());
+        if ft.is_dir() {
+            count += copy_dir_recursive(&entry.path(), &target)?;
+        } else if ft.is_file() {
+            std::fs::copy(entry.path(), &target)?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+pub fn copy_file(from: &str, to: &str, roots: &[PathBuf]) -> Result<Value, GuardError> {
+    let src = guard_path(from, roots)?;
+    let dst = guard_path(to, roots)?;
+    if !src.exists() {
+        return Ok(json!({"ok": false, "error": format!("Source does not exist: {from}")}));
+    }
+    if let Some(parent) = dst.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if src.is_dir() {
+        match copy_dir_recursive(&src, &dst) {
+            Ok(files) => Ok(json!({
+                "ok": true,
+                "from": src.to_string_lossy(),
+                "to": dst.to_string_lossy(),
+                "files_copied": files,
+            })),
+            Err(err) => Ok(json!({"ok": false, "error": err.to_string()})),
+        }
+    } else {
+        match std::fs::copy(&src, &dst) {
+            Ok(bytes) => Ok(json!({
+                "ok": true,
+                "from": src.to_string_lossy(),
+                "to": dst.to_string_lossy(),
+                "bytes_copied": bytes,
+            })),
+            Err(err) => Ok(json!({"ok": false, "error": err.to_string()})),
+        }
+    }
+}
+
+pub fn delete_file(path: &str, recursive: bool, roots: &[PathBuf]) -> Result<Value, GuardError> {
+    let p = guard_path(path, roots)?;
+    if p.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(crate::scratchpad::SCRATCHPAD_NAME))
+    {
+        return Err(GuardError::InvalidTraversal(
+            "Direct deletion of scratchpad.md is forbidden.".to_string(),
+        ));
+    }
+    // Never delete a workspace root itself!
+    for root in roots {
+        if let Ok(canon_root) = std::fs::canonicalize(root)
+            && canon_root == p
+        {
+            return Err(GuardError::InvalidTraversal(
+                "Deleting the workspace root directory itself is forbidden.".to_string(),
+            ));
+        }
+    }
+    if !p.exists() {
+        return Ok(json!({"ok": false, "error": format!("Path does not exist: {path}")}));
+    }
+    if p.is_dir() {
+        let res = if recursive {
+            std::fs::remove_dir_all(&p)
+        } else {
+            std::fs::remove_dir(&p)
+        };
+        match res {
+            Ok(()) => Ok(json!({"ok": true, "deleted": p.to_string_lossy(), "was_dir": true})),
+            Err(err) => Ok(json!({
+                "ok": false,
+                "error": if !recursive {
+                    format!("{err} (pass recursive=true to delete a non-empty directory)")
+                } else {
+                    err.to_string()
+                }
+            })),
+        }
+    } else {
+        match std::fs::remove_file(&p) {
+            Ok(()) => Ok(json!({"ok": true, "deleted": p.to_string_lossy(), "was_dir": false})),
+            Err(err) => Ok(json!({"ok": false, "error": err.to_string()})),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -622,12 +875,46 @@ mod tests {
         assert_eq!(capped["truncated"], true);
         assert_eq!(capped["end_line"], 150);
 
-        let searched =
-            search_in_files("marker_200", &root.to_string_lossy(), &roots, Some("*.rs"), 20, 8_000)
-                .unwrap();
+        let searched = search_in_files(
+            "marker_200",
+            &root.to_string_lossy(),
+            &roots,
+            Some("*.rs"),
+            1,
+            20,
+            8_000,
+        )
+        .unwrap();
         assert_eq!(searched["ok"], true);
         assert_eq!(searched["count"], 1);
         assert_eq!(searched["matches"][0]["line"], 200);
+        assert!(searched["matches"][0]["context"].as_str().unwrap().contains("200 |"));
+
+        let numbered = read_file(&big.to_string_lossy(), &roots, 4_000).unwrap();
+        assert_eq!(numbered["line_numbered"], true);
+        assert!(numbered["content"].as_str().unwrap().starts_with("   1 | let val_1"));
+
+        let plain = read_file_with_options(&big.to_string_lossy(), &roots, 4_000, false).unwrap();
+        assert_eq!(plain["line_numbered"], false);
+        assert!(plain["content"].as_str().unwrap().starts_with("let val_1"));
+
+        let tree = list_tree(&root.to_string_lossy(), &roots, 2, 10).unwrap();
+        assert_eq!(tree["ok"], true);
+        assert_eq!(tree["truncated"], true);
+
+        let sub = root.join("nested").join("dir");
+        assert_eq!(make_dir(&sub.to_string_lossy(), &roots).unwrap()["ok"], true);
+        let copied = sub.join("big_copy.rs");
+        assert_eq!(
+            copy_file(&big.to_string_lossy(), &copied.to_string_lossy(), &roots).unwrap()["ok"],
+            true
+        );
+        let moved = sub.join("big_moved.rs");
+        assert_eq!(
+            move_file(&copied.to_string_lossy(), &moved.to_string_lossy(), &roots).unwrap()["ok"],
+            true
+        );
+        assert_eq!(delete_file(&moved.to_string_lossy(), false, &roots).unwrap()["ok"], true);
 
         let found = find_similar_files("big", &root.to_string_lossy(), &roots, 10).unwrap();
         assert_eq!(found["matches"][0]["name"], "big.rs");

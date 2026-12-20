@@ -13,12 +13,15 @@ flate2.workspace = true
 futures-util.workspace = true
 htmd.workspace = true
 ignore.workspace = true
+pdf-extract.workspace = true
+quick-xml.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
 scraper.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+similar.workspace = true
 tar.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
@@ -27,6 +30,7 @@ tokio-util.workspace = true
 toml.workspace = true
 url.workspace = true
 uuid.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 axum.workspace = true

@@ -46,6 +46,7 @@ async fn live_import_anthropics_and_superpowers_skill_packs() {
         enabled: true,
         max_catalog_entries: 12,
         disabled_skills: vec![],
+        ..Default::default()
     };
     let reg = SkillRegistry::discover(&dest, None, &cfg);
     let summaries = reg.list_summaries();

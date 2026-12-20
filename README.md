@@ -1,12 +1,31 @@
-# Local-Agent-Rs (v1.5)
+# Local-Agent-Rs (v1.6)
 
-> A **high-performance Rust + React/TypeScript general-purpose AI assistant & Tailscale remote workspace** — evolving from an AI-assisted port of Python [`local-agent`](https://github.com/Nikunj-Gupta-1/local-agent) into a single-binary, KV-cache-friendly, multi-device personal assistant with **Light & Deep Assistant modes**, **rolling working memory**, **efficient two-stage web search**, **local `SKILL.md` skills**, and **per-session multi-device isolation**.
+> A **high-performance Rust + React/TypeScript general-purpose AI assistant & Tailscale remote workspace** — evolving from an AI-assisted port of Python [`local-agent`](https://github.com/Nikunj-Gupta-1/local-agent) into a single-binary, KV-cache-friendly, multi-device personal assistant with **Light & Deep Assistant modes**, a **Deep Mode Capability Router** (dynamic skill + tool-group selection with optional Helper Model), **33 guarded workspace/document/process/web/skill tools**, **rolling working memory**, **efficient two-stage web search**, **local `SKILL.md` skills + `run_skill_script`**, and **per-session multi-device isolation**.
 
 `Local-Agent-Rs` turns a Windows 11 PC (or macOS/Linux host) running local models (**Magnitude**, **LM Studio**, **Ollama**) and/or cloud models (**Google Gemini**, **OpenRouter**) into an authenticated multi-agent assistant for **long-form writing, web research, document analysis, planning, automation, and coding** — accessible from your laptop, iPhone, or browser over **Tailscale**, as well as in the terminal via CLI.
 
 ---
 
-## What's New in v1.5
+## What's New in v1.6
+
+1. **Deep Mode Capability Router (`agents/router.rs`) & Helper Model**
+   - Automatically inspects your request, prior conversation history, rolling summary, and active pins before planning and after subtask compaction — dynamically toggling relevant skills and optional tool groups (`documents`, `processes`, `api_and_diff`, `clipboard`, `web`) with full UI sync (`Router`, `Pinned ON`, `Pinned OFF`).
+   - Supports an optional lightweight **Helper Model** (e.g., a fast 1.7B local model alongside a large 35B main model) for Capability Routing and post-subtask compaction, cutting Deep Mode turn latency dramatically without compromising main reasoning quality.
+   - Light Mode stays fast and predictable: Router is bypassed and only built-in starter skills are enabled by default unless you explicitly toggle others.
+2. **Expanded Toolbelt (33 Guarded Tools)**
+   - **Precision File & Editing:** `read_file` with optional `line_numbers: true` + `start_line`/`end_line`, `get_line_numbers`, `edit_file` (exact search-and-replace with uniqueness check & HITL diff preview), `edit_file_lines`, `write_file` (with automatic newline-boundary protection on `append=true`), `move_file`, `copy_file`, `delete_file`, `make_dir`, `glob_files`, `stat_file`.
+   - **Native Documents, Network & Diff:** Pure-Rust `read_document` (`.pdf`, `.docx`, `.xlsx`, `.csv`, `.tsv`), `download_file`, `http_request` (with metadata-host blocking), `diff_files`, and OS-native `clipboard_read` / `clipboard_write` (PowerShell UTF-8 on Windows, `pbpaste`/`pbcopy` on macOS).
+   - **Multi-Shell & Background Processes:** `run_command` with optional `shell` selector (`powershell`, `cmd`, `wsl` on Windows; `zsh`/`bash`/`sh` on macOS/Linux) plus `start_process`, `read_process_output`, and `stop_process` with session-scoped auto-cleanup.
+   - **Self-Inspection & Skill Execution:** `read_scratchpad`, `read_history`, and HITL-gated `run_skill_script` (executes `.py`, `.js`, `.ts`, `.ps1`, `.cmd`, `.sh` strictly confined inside `<skill_dir>/scripts/`).
+   - **Built-in `windows-terminal` Skill + 5 Curated Skill Packs:** Ships with 5 built-in starter skills (`windows-terminal`, `long-form-writer`, `deep-researcher`, `document-analyst`, `skill-creator`) and one-click curated pack imports (`anthropics/skills`, `obra/superpowers`, `AshExplained/roblox-skills`, `gamedev-skills/awesome-gamedev-agent-skills`, `addyosmani/agent-skills`).
+3. **Full Session Replay, Steering, `ask_user` & Hardened Multi-Turn Critic (`v1.6.1`–`v1.6.2`)**
+   - **Rich Session Timeline Replay (`timeline_json`):** Switching sessions or refreshing restores full chronological thinking blocks, tool calls, diffs, Critic verdicts, and answers — not just the last message.
+   - **Mid-Loop Steering & Smart `"Continue"`:** Redirecting mid-run injects your feedback immediately into the active tool loop and Critic evaluation. Typing `"continue"` on a paused Deep Mode session pauses with an `ask_user` confirmation showing its understanding and remaining subtasks so you can approve or tweak before resuming.
+   - **Accurate Critic Context & Endurance:** Critic sees full multi-turn conversation history, user steers, `ask_user` answers, and up to 12k chars of the assistant's actual deliverable without false rejections. Verified across 32 interactive scenarios (`LFM3-1.7B` & `Gemma4-E4B`) plus a ~3-hour `Qwen4-35B-A3B` endurance audit (60–73 min continuous Deep Mode runs at ~25 MB daemon RSS).
+
+---
+
+## Core Architecture Highlights (v1.5 → v1.6)
 
 1. **Two General-Purpose Assistant Modes (Replacing Auto-Classification & Coding Lock-In)**
    - **Light Assistant Mode:** Minimal general-purpose tool-aware system prompt (`prompts/system_light.txt`), direct AI access + workspace/web/skill tools, and an **optional Critic toggle** (OFF by default; when toggled ON, retries until Critic is satisfied or you click Stop).
@@ -53,10 +72,11 @@
 crates/
 ├── local-agent-core/     # Config (TOML), KV-cache context budgeting & disk-offload masking,
 │                         # ContextCompactor (rolling summary + continuity ledger + pinned facts),
-│                         # ScratchpadManager, 17 workspace/web/skill tools,
-│                         # SkillRegistry (SKILL.md + pure-Rust GitHub tarball importer),
+│                         # ScratchpadManager, 33 workspace/document/process/web/skill tools,
+│                         # CapabilityRouter (Deep Mode skill & tool-group router + Helper Model),
+│                         # SkillRegistry (SKILL.md + curated packs + pure-Rust GitHub tarball importer),
 │                         # 5 strict-UTF-8 streaming providers, SQLite FTS5 + vector RAG memory,
-│                         # SessionStore (F3 + per-session scratchpad & overrides),
+│                         # SessionStore (F3 + per-session history, timeline_json, scratchpad & overrides),
 │                         # non-deadlocking HitlGate, and per-session Planner/Executor/Critic engine
 ├── local-agent-cli/      # Terminal REPL, slash commands (/light, /deep, /critic, /web, /skills,
 │                         # /skill, /sessions, /memory), setup wizard, ANSI diff & metrics UI
@@ -68,7 +88,7 @@ crates/
 prompts/
 ├── system_light.txt      # Minimal general-purpose Light Assistant prompt
 └── system_deep.txt       # Thorough general-purpose Deep Assistant prompt
-skills/                   # 4 built-in starter SKILL.md playbooks (auto-seeded into <data_dir>/skills/)
+skills/                   # 5 built-in starter SKILL.md playbooks (auto-seeded into <data_dir>/skills/)
 web/                      # Responsive desktop & mobile Web GUI + installable PWA
                           # (React 19 + Vite 8 + TypeScript 7 + Tailwind CSS v4 + KaTeX + QR)
 scripts/                  # Windows 11 service/firewall scripts (.ps1/.cmd) & macOS foreground scripts
@@ -172,11 +192,12 @@ All scripts include `.cmd` wrappers so they work cleanly under default PowerShel
 On macOS, `Local-Agent-Rs` runs strictly in the **foreground inside Terminal** — no background `launchd` service — so pressing `Ctrl+C` or closing the Terminal window stops it cleanly:
 
 ```bash
+# Build (required on first setup AND after `git pull` to pick up new Rust & Web UI changes)
 ./scripts/macos/build.sh
 ./scripts/macos/run.sh
 ```
 
-Or double-click `scripts/macos/Local-Agent.command` in Finder.
+Or double-click `scripts/macos/Local-Agent.command` in Finder after building.
 
 ---
 
@@ -221,7 +242,7 @@ cargo build --release --workspace
 
 ### Lint & Test Commands
 ```bash
-# Strict lint & offline workspace test suite (52 tests)
+# Strict lint & offline workspace test suite (64 tests)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
@@ -239,7 +260,8 @@ cargo run -p local-agent-cli
 ---
 
 ## More Docs & License
+- [`SEARXNG_SETUP.md`](SEARXNG_SETUP.md) — Self-hosted local SearXNG setup & management guide (WSL2 Ubuntu, zero Docker)
 - [`tools/colab-bridge/README.md`](tools/colab-bridge/README.md) — Optional Google Colab GPU bridge (`G4` / `A100` / `L4` / `T4`) via official `google-colab-cli`
 - [`PROGRESS.md`](PROGRESS.md) — Stage-by-stage build, audit & verification log
-- [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md) — Architecture blueprint & v1.5 design rationale
+- [`docs/IMPLEMENTATION_PLAN.md`](docs/IMPLEMENTATION_PLAN.md) — Architecture blueprint & design rationale
 - Licensed under [MIT](LICENSE)

@@ -31,10 +31,10 @@ import {
 import { api, AuthError, LocalModelBusyError } from './api';
 import {
   applyAgentEvent,
-  historyToTimeline,
   markHitlResolved,
   nextTimelineId,
   sealOpenBlocks,
+  storedEventsToTimeline,
 } from './timeline';
 import {
   PROVIDER_META,
@@ -200,6 +200,29 @@ export function App() {
         setMetrics(ev.metrics);
       } else if (ev.type === 'scratchpad_updated') {
         setState((prev) => (prev ? { ...prev, scratchpad: ev.scratchpad } : prev));
+      } else if (ev.type === 'capabilities_routed') {
+        setState((prev) => {
+          if (!prev) return prev;
+          const existing = prev.session_overrides.missing_skill_suggestions ?? [];
+          const incoming = ev.missing_suggestions ?? [];
+          const mergedSug = [...existing];
+          for (const s of incoming) {
+            if (!mergedSug.some((e) => e.suggested_name === s.suggested_name)) {
+              mergedSug.push(s);
+            }
+          }
+          return {
+            ...prev,
+            enabled_skills_count: ev.active_skills.length,
+            session_overrides: {
+              ...prev.session_overrides,
+              active_skills: ev.active_skills,
+              injected_skills: ev.injected_skills,
+              active_tool_groups: ev.active_tool_groups,
+              missing_skill_suggestions: mergedSug,
+            },
+          };
+        });
       } else if (ev.type === 'complete') {
         setStatusLine(null);
         setState((prev) =>
@@ -265,7 +288,7 @@ export function App() {
       setPresenceDevicesCount(Math.max(1, st.connected_devices_count ?? 1));
       setLocalLock(st.local_lock ?? null);
       if (syncTimeline) {
-        setTimeline(historyToTimeline(st.active_history));
+        setTimeline(storedEventsToTimeline(st.active_timeline_events, st.active_history));
       }
       refreshTree(st.active_session_id);
       if (syncTimeline && st.is_running) {
@@ -559,7 +582,7 @@ export function App() {
       setStatusLine(null);
       sessionIdRef.current = id;
       saveTabSessionId(id);
-      setTimeline(historyToTimeline(rec.history));
+      setTimeline(storedEventsToTimeline(rec.timeline_events, rec.history));
       setMetrics(null);
       const st = await hydrateState(false, id);
       if (selectSeqRef.current === mySelect && st?.is_running) {
@@ -615,6 +638,17 @@ export function App() {
   function handleInsertSkillCommand(skillName: string) {
     const prefix = `/skill ${skillName} `;
     setPrompt((prev) => (prev.trim() ? `${prefix}${prev}` : prefix));
+    composerRef.current?.focus();
+  }
+
+  function handleDraftMissingSkill(suggestion: {
+    suggested_name: string;
+    reason: string;
+    search_query: string;
+  }) {
+    setPrompt(
+      `/skill skill-creator Create a concise, practical local Agent Skill named "${suggestion.suggested_name}" in my LocalAgent skills directory. Reason needed: ${suggestion.reason}`
+    );
     composerRef.current?.focus();
   }
 
@@ -931,14 +965,25 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setInspectorOpen((v) => !v)}
-                className={`min-h-10 min-w-10 rounded-xl flex items-center justify-center cursor-pointer ${
+                className={`min-h-10 px-2.5 rounded-xl flex items-center gap-1.5 text-xs font-medium cursor-pointer border transition ${
                   inspectorOpen
-                    ? 'bg-indigo-500/15 text-indigo-500 dark:text-indigo-400'
-                    : 'hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300'
+                    ? 'border-indigo-500/40 bg-indigo-500/15 text-indigo-600 dark:text-indigo-300'
+                    : 'border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300'
                 }`}
-                title="Toggle Live Inspector (Working Memory, DAG & Evidence)"
+                title="Open Scratchpad & Live Inspector (Goal, Pinned Facts, Rolling Summary, Plan & Evidence)"
               >
-                <PanelRight className="w-4 h-4" />
+                <PanelRight className="w-4 h-4 shrink-0" />
+                <span className="hidden md:inline">Scratchpad</span>
+                {state.scratchpad.plan.length > 0 ? (
+                  <span className="px-1.5 py-0.5 rounded-md bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 font-mono text-[10px]">
+                    {state.scratchpad.plan.filter((s) => s.status === 'done').length}/
+                    {state.scratchpad.plan.length}
+                  </span>
+                ) : (state.scratchpad.rolling_summary ||
+                    state.scratchpad.continuity_ledger ||
+                    state.scratchpad.goal) ? (
+                  <span className="w-2 h-2 rounded-full bg-teal-400 shrink-0" />
+                ) : null}
               </button>
 
               {showLogoutButton && (
@@ -1315,6 +1360,52 @@ export function App() {
               </div>
             )}
 
+            {/* Missing Skill Suggestion Banner (from Post-Compaction Capability Router) */}
+            {(() => {
+              const activeSuggestions = (
+                state.session_overrides.missing_skill_suggestions ?? []
+              ).filter((s) => !s.dismissed);
+              if (activeSuggestions.length === 0) return null;
+              const top = activeSuggestions[activeSuggestions.length - 1];
+              return (
+                <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs flex items-center justify-between gap-2 flex-wrap">
+                  <div className="min-w-0 text-amber-800 dark:text-amber-200">
+                    <span className="font-semibold">Suggested Skill:</span>{' '}
+                    <code className="font-mono font-semibold">{top.suggested_name}</code> —{' '}
+                    {top.reason}
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleDraftMissingSkill(top)}
+                      className="px-2 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-medium cursor-pointer"
+                    >
+                      Draft Skill
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveModal('skills')}
+                      className="px-2 py-1 rounded-lg border border-amber-500/40 text-amber-800 dark:text-amber-200 text-[11px] cursor-pointer"
+                    >
+                      Import
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await api
+                          .dismissSkillSuggestion(state.active_session_id, top.suggested_name)
+                          .catch(() => {});
+                        hydrateState(false).catch(() => {});
+                      }}
+                      className="px-1.5 py-1 rounded-lg text-slate-500 hover:text-slate-800 dark:hover:text-white text-[11px] cursor-pointer"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
+
             {/* Multi-line Composer */}
             <div className="flex items-end gap-2 rounded-2xl border border-slate-300 dark:border-slate-700/90 bg-slate-50 dark:bg-slate-900/90 p-1.5 focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-500/25 transition">
               <textarea
@@ -1438,6 +1529,7 @@ export function App() {
           sessionId={state.active_session_id}
           onClose={() => setActiveModal(null)}
           onInsertSkillCommand={handleInsertSkillCommand}
+          onDraftMissingSkill={handleDraftMissingSkill}
           onSkillsChanged={() => {
             hydrateState(false).catch(() => {});
           }}

@@ -17,23 +17,37 @@ Judge objectively whether ExecutorAgent genuinely and completely satisfied the t
 Original User Request:
 {original_request}
 
+Recent Conversation History (prior turns in this session — use for follow-ups like 'make section 2 shorter'):
+{recent_conversation}
+
+Working Memory / Rolling Summary:
+{rolling_summary}
+
+Live User Steers & Tool Rejections During This Run (MUST honor user overrides!):
+{user_steers}
+
 Target Task:
   ID: {subtask_id}
   Title: {title}
   Scope: {scope}
 
-ExecutorAgent Output & Observed Tool Evidence:
+ExecutorAgent Output & Observed Tool Evidence (includes ALL assistant turns from this attempt):
 ---
 {agent_summary}
 ---
 
 Verification rules:
-- Evaluate ONLY against the Original User Request and Target Task above. Ignore any unrelated historical notes, memories, or workspace files that the user did not ask about in this request.
-- You have read-only inspection tools (stat_file, read_file, read_file_lines, list_dir, search_in_files) to inspect created/edited files and verify actual content and `word_count`.
+{scope_boundary_rule}
+- You have read-only inspection tools (stat_file, read_file, read_file_lines, read_scratchpad, read_history, list_dir, list_tree, search_in_files, diff_files) to inspect created/edited files and verify actual content, `word_count`, or earlier conversation turns.
+- **User overrides, clarification & approval rules (CRITICAL):**
+  - If the user rejected a tool action (e.g., rejected `write_file` saying 'no need to save as document'), answered `ask_user` with instructions (e.g., 'already verified — finish up'), or sent a live steering instruction, HONOR the user's override — NEVER penalize ExecutorAgent for obeying the user's explicit instruction/rejection/steer, and inspect ALL assistant turns above (not just a brief closing acknowledgment turn)!
+  - If ExecutorAgent wrote clarification questions to the user in plain prose instead of calling `ask_user`, do NOT instruct it to guess or invent user preferences! Set `satisfied=false` and set `next_action` to: 'Call the `ask_user` tool with your concise clarification question(s) so the user can answer directly, then complete the task using their answer.'
+  - If the Original User Request explicitly asked to pause/wait for user review or approval before building (e.g., 'plan first, do not start building yet') and the requested planning artifacts are complete, mark `satisfied=true`.
+  - Ensure your `satisfied` boolean strictly matches your `reason` (never write a reason saying the task succeeded while setting `satisfied=false`).
 - Mark satisfied=false if:
   1. Any created file contains placeholders, stubs, `TODO`, `[insert ...]`, or outlines when full content was requested.
   2. Quantitative requirements were not met (e.g., requested ~3,000 words but `stat_file` shows only 800 words — tell ExecutorAgent the exact current word count and instruct it to append the missing words via `write_file(append=true)`).
-  3. A required tool failed without recovery, an expected deliverable was not created/verified, or claims contradict observed evidence.
+  3. A required tool failed without recovery (excluding tools explicitly rejected by the user!), an expected deliverable was not created/verified, or claims contradict observed evidence.
 - Keep `needs_replan=false` unless the task itself is genuinely impossible without PlannerAgent changing the DAG. For normal missing content, errors, or quality fixes, set `needs_replan=false` and give a specific, actionable `next_action`.
 
 Reply with ONLY a valid JSON object:
@@ -43,6 +57,33 @@ Reply with ONLY a valid JSON object:
   \"next_action\": \"specific instruction for ExecutorAgent retry (empty if satisfied)\",
   \"needs_replan\": false
 }";
+
+/// Extra session context handed to CriticAgent so it never judges follow-ups,
+/// live steers, or HITL rejections blind.
+#[derive(Debug, Clone, Default)]
+pub struct CriticContext {
+    pub recent_conversation: String,
+    pub rolling_summary: String,
+    pub user_steers: Vec<String>,
+}
+
+/// Keep both the start (60%) and end (40%) of long text when bounding to `max_chars`
+/// so CriticAgent never misses sources, citations, or conclusions at the end.
+pub fn clip_head_and_tail(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars || max_chars < 200 {
+        return text.chars().take(max_chars).collect();
+    }
+    let head_len = (max_chars * 60) / 100;
+    let tail_len = max_chars.saturating_sub(head_len + 64);
+    let head: String = text.chars().take(head_len).collect();
+    let tail: String = text
+        .chars()
+        .skip(total.saturating_sub(tail_len))
+        .collect();
+    let omitted = total.saturating_sub(head_len + tail_len);
+    format!("{head}\n\n[... middle {omitted} chars omitted for budget ...]\n\n{tail}")
+}
 
 #[derive(Debug, Clone)]
 pub struct CriticVerdict {
@@ -131,6 +172,7 @@ impl CriticAgent {
         provider: &dyn LlmProvider,
         user_request: &str,
         report: &ExecutionReport,
+        critic_ctx: &CriticContext,
         context_window: usize,
         cancel: &CancellationToken,
         run_tool: F,
@@ -151,6 +193,7 @@ impl CriticAgent {
             &synthetic,
             report,
             user_request,
+            critic_ctx,
             context_window,
             cancel,
             run_tool,
@@ -167,6 +210,7 @@ impl CriticAgent {
         subtask: &Subtask,
         report: &ExecutionReport,
         original_request: &str,
+        critic_ctx: &CriticContext,
         context_window: usize,
         cancel: &CancellationToken,
         mut run_tool: F,
@@ -175,20 +219,30 @@ impl CriticAgent {
         F: FnMut(String, Value, ToolCall) -> Fut,
         Fut: Future<Output = Value>,
     {
+        let resp_char_budget = if context_window <= 8_192 {
+            4_500
+        } else if context_window <= 16_384 {
+            8_000
+        } else {
+            12_000
+        };
+        let total_summary_budget = resp_char_budget + 4_000;
+
         let mut summary_parts = Vec::new();
-        if !report.last_response.trim().is_empty() {
-            let clipped: String = report.last_response.chars().take(1_400).collect();
+        let full_transcript = report.full_assistant_transcript();
+        if !full_transcript.trim().is_empty() {
+            let clipped = clip_head_and_tail(&full_transcript, resp_char_budget);
             summary_parts.push(format!("ExecutorAgent response:\n{clipped}"));
         }
         if !report.tool_records.is_empty() {
-            let start = report.tool_records.len().saturating_sub(8);
+            let start = report.tool_records.len().saturating_sub(12);
             let lines: Vec<String> = report.tool_records[start..]
                 .iter()
                 .map(|t| {
                     let err_part = if t.error.is_empty() {
                         String::new()
                     } else {
-                        format!(": {}", t.error.chars().take(120).collect::<String>())
+                        format!(": {}", t.error.chars().take(200).collect::<String>())
                     };
                     format!("  -> {} (ok={}){err_part}", t.name, t.ok)
                 })
@@ -196,7 +250,7 @@ impl CriticAgent {
             summary_parts.push(format!("Tools executed:\n{}", lines.join("\n")));
         }
         if !report.evidence_snippets.is_empty() {
-            let start = report.evidence_snippets.len().saturating_sub(8);
+            let start = report.evidence_snippets.len().saturating_sub(12);
             let lines: Vec<String> = report.evidence_snippets[start..]
                 .iter()
                 .map(|e| format!("  * {e}"))
@@ -207,12 +261,49 @@ impl CriticAgent {
         let summary_joined = if summary_parts.is_empty() {
             "(no output)".to_string()
         } else {
-            summary_parts.join("\n\n").chars().take(3_200).collect()
+            clip_head_and_tail(&summary_parts.join("\n\n"), total_summary_budget)
+        };
+
+        // Combine explicit live steers + any HITL rejection messages recorded in tool_records
+        let mut all_steers: Vec<String> = critic_ctx.user_steers.clone();
+        for s in &report.user_steers {
+            if !all_steers.contains(s) {
+                all_steers.push(s.clone());
+            }
+        }
+        for tr in &report.tool_records {
+            if !tr.ok && tr.error.starts_with("Action rejected by user") {
+                let note = format!("User rejected `{}`: {}", tr.name, tr.error);
+                if !all_steers.contains(&note) {
+                    all_steers.push(note);
+                }
+            }
+        }
+        for ev in &report.evidence_snippets {
+            if ev.starts_with("ask_user ->") && !all_steers.contains(ev) {
+                all_steers.push(format!("User answered ask_user: {ev}"));
+            }
+        }
+        let steers_block = if all_steers.is_empty() {
+            "(none)".to_string()
+        } else {
+            all_steers
+                .iter()
+                .map(|s| format!("- {s}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let scope_boundary_rule = if subtask.id > 0 {
+            "- **DEEP MODE SUBTASK SCOPE RULE (CRITICAL):** You are verifying ONLY **Target Task [ID]**'s `Scope` right now — NOT the entire Original User Request! Later subtasks in the plan handle the remaining steps. NEVER reject Subtask [1] because later subtasks (such as writing subsequent files, downloading later URLs, or final verification) have not run yet! Use Original User Request strictly as background context."
+        } else {
+            "- Evaluate against the Original User Request, Recent Conversation History, Live User Steers, and Target Task above. Ignore unrelated workspace files the user did not ask about."
         };
 
         let today = chrono::Local::now().format("%Y-%m-%d").to_string();
         let user_prompt = CRITIC_PROMPT
             .replace("{current_date}", &today)
+            .replace("{scope_boundary_rule}", scope_boundary_rule)
             .replace(
                 "{original_request}",
                 if original_request.trim().is_empty() {
@@ -221,6 +312,23 @@ impl CriticAgent {
                     original_request
                 },
             )
+            .replace(
+                "{recent_conversation}",
+                if critic_ctx.recent_conversation.trim().is_empty() {
+                    "(first turn — no prior messages)"
+                } else {
+                    critic_ctx.recent_conversation.trim()
+                },
+            )
+            .replace(
+                "{rolling_summary}",
+                if critic_ctx.rolling_summary.trim().is_empty() {
+                    "(none)"
+                } else {
+                    critic_ctx.rolling_summary.trim()
+                },
+            )
+            .replace("{user_steers}", &steers_block)
             .replace("{subtask_id}", &subtask.id.to_string())
             .replace("{title}", &subtask.title)
             .replace("{scope}", &subtask.scope)

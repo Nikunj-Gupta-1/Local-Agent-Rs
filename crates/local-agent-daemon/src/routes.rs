@@ -19,6 +19,7 @@ use local_agent_core::providers::build_provider;
 use local_agent_core::session::{SessionRecord, SessionSummary};
 use local_agent_core::skills::{
     delete_user_skill, import_from_github, import_skills_from_dir, sanitize_skill_name,
+    CURATED_SKILL_PACKS,
 };
 use local_agent_core::tools::files::{list_workspace_tree, read_file, stat_file};
 use local_agent_core::tools::guard::{strip_windows_verbatim, GuardError};
@@ -26,7 +27,7 @@ use local_agent_core::tools::web::web_search;
 use local_agent_core::types::{
     AgentEvent, AssistantMode, ChatMessage, ClassifierMode, ConnectionTestResult, ContextMode,
     HitlResponse, LocalLockConflict, LocalLockPolicy, MemoryItem, ProviderKind, SafetyMode,
-    ScratchpadSnapshot, SessionOverrides, WebSearchBackend,
+    ScratchpadSnapshot, SessionOverrides, ToolGroup, WebSearchBackend,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
@@ -70,6 +71,7 @@ pub struct DaemonStateResponse {
     pub config_path: String,
     pub active_session_id: String,
     pub active_history: Vec<ChatMessage>,
+    pub active_timeline_events: Vec<Value>,
     pub is_running: bool,
     pub workspace_root: String,
     pub active_model: String,
@@ -126,6 +128,10 @@ pub struct SkillsConfigPatch {
     pub enabled: Option<bool>,
     pub disabled_skills: Option<Vec<String>>,
     pub max_catalog_entries: Option<usize>,
+    pub router_enabled: Option<bool>,
+    pub max_injected_skills: Option<usize>,
+    pub max_injected_chars: Option<usize>,
+    pub light_mode_builtin_only: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -151,6 +157,11 @@ pub struct ConfigPatch {
     pub auto_summarize_turns: Option<bool>,
     #[serde(default, with = "double_option")]
     pub max_output_tokens_override: Option<Option<usize>>,
+    #[serde(default, with = "double_option")]
+    pub helper_provider: Option<Option<ProviderKind>>,
+    #[serde(default, with = "double_option")]
+    pub helper_model: Option<Option<String>>,
+    pub create_edit_backups: Option<bool>,
     pub ollama_embeddings: Option<bool>,
     pub command_timeout_secs: Option<u64>,
     pub workspace_root: Option<String>,
@@ -381,6 +392,13 @@ pub fn build_router_with_options(state: DaemonState, opts: DaemonRouterOptions) 
         )
         .route("/sessions/{id}/activate", post(activate_session))
         .route("/sessions/{id}/settings", patch(patch_session_settings))
+        .route("/sessions/{id}/skills/pin", post(pin_session_skill_route))
+        .route("/sessions/{id}/skills/reset", post(reset_session_skills_route))
+        .route(
+            "/sessions/{id}/skills/dismiss-suggestion",
+            post(dismiss_skill_suggestion_route),
+        )
+        .route("/sessions/{id}/tools/groups", post(pin_session_tool_group_route))
         .route("/sessions/{id}/interrupt", post(interrupt_session_route))
         .route("/sessions/{id}/redirect", post(redirect_session_route))
         .route("/sessions/{id}/events", get(subscribe_session_events_route))
@@ -425,14 +443,17 @@ fn build_state_response_for(ctx: &RouterCtx, session_id: Option<&str>) -> Daemon
     let connected_devices_count = ctx.presence.connected_device_count();
     let skills = ctx.daemon.engine.discover_skills(Some(&sid));
     let enabled_skills_count = skills
-        .list_summaries()
-        .into_iter()
-        .filter(|s| s.enabled)
-        .count();
+        .effective_active_skills(
+            view.effective_config.assistant_mode,
+            &view.effective_config.skills,
+            &view.overrides,
+        )
+        .len();
 
     DaemonStateResponse {
         active_session_id: view.session_id,
         active_history: view.history,
+        active_timeline_events: view.timeline_events,
         is_running: view.is_running,
         workspace_root: view.workspace_root,
         active_model: view.active_model,
@@ -789,6 +810,19 @@ async fn patch_config(
         }
     }
 
+    if let Some(hp) = patch.helper_provider {
+        cfg.agents.helper_provider = hp;
+    }
+    if let Some(hm) = patch.helper_model {
+        cfg.agents.helper_model = hm.and_then(|s| {
+            let t = s.trim().to_string();
+            if t.is_empty() { None } else { Some(t) }
+        });
+    }
+    if let Some(bak) = patch.create_edit_backups {
+        cfg.agents.create_edit_backups = bak;
+    }
+
     if let Some(sp) = patch.skills {
         if let Some(v) = sp.enabled {
             cfg.skills.enabled = v;
@@ -798,6 +832,18 @@ async fn patch_config(
         }
         if let Some(c) = sp.max_catalog_entries {
             cfg.skills.max_catalog_entries = c.clamp(1, 64);
+        }
+        if let Some(r) = sp.router_enabled {
+            cfg.skills.router_enabled = r;
+        }
+        if let Some(mi) = sp.max_injected_skills {
+            cfg.skills.max_injected_skills = mi.clamp(1, 3);
+        }
+        if let Some(mc) = sp.max_injected_chars {
+            cfg.skills.max_injected_chars = mc.clamp(2_000, 32_000);
+        }
+        if let Some(lb) = sp.light_mode_builtin_only {
+            cfg.skills.light_mode_builtin_only = lb;
         }
     }
 
@@ -895,21 +941,105 @@ async fn test_web_search(
     Json(res)
 }
 
-// ── Skills Management Endpoints ──
+// ── Skills & Session Capability Router Management Endpoints ──
+
+#[derive(Debug, Deserialize)]
+struct PinSkillRequest {
+    name: String,
+    mode: String, // "on" | "off" | "auto"
+}
+
+#[derive(Debug, Deserialize)]
+struct PinToolGroupRequest {
+    group: String,
+    mode: String, // "on" | "off" | "auto"
+}
+
+#[derive(Debug, Deserialize)]
+struct DismissSuggestionRequest {
+    suggested_name: String,
+}
+
+fn build_skills_payload(ctx: &RouterCtx, session_id: Option<&str>) -> Value {
+    let sid = session_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| ctx.daemon.engine.active_session_id());
+    let view = ctx.daemon.engine.session_state_view(&sid);
+    let eff = &view.effective_config;
+    let ov = &view.overrides;
+    let reg = ctx.daemon.engine.discover_skills(Some(&sid));
+
+    let skills: Vec<Value> = reg
+        .list_summaries()
+        .into_iter()
+        .map(|s| {
+            let act = reg.activation_state_for(&s.name, eff.assistant_mode, &eff.skills, ov);
+            json!({
+                "name": s.name,
+                "description": s.description,
+                "source": s.source,
+                "category": s.category,
+                "path": s.path,
+                "enabled": s.enabled,
+                "has_scripts": s.has_scripts,
+                "has_references": s.has_references,
+                "activation_state": act,
+            })
+        })
+        .collect();
+
+    let tool_groups: Vec<Value> = ToolGroup::ALL
+        .iter()
+        .map(|&g| {
+            let state = if ov.pinned_tool_groups_off.contains(&g) {
+                "pinned_off"
+            } else if ov.pinned_tool_groups_on.contains(&g) {
+                "pinned_on"
+            } else if eff.assistant_mode == AssistantMode::Deep
+                && ov.active_tool_groups.contains(&g)
+            {
+                "router_on"
+            } else {
+                "off"
+            };
+            json!({
+                "id": g.as_str(),
+                "label": g.label(),
+                "description": g.description(),
+                "state": state,
+            })
+        })
+        .collect();
+
+    let suggestions: Vec<_> = ov
+        .missing_skill_suggestions
+        .iter()
+        .filter(|s| !s.dismissed)
+        .cloned()
+        .collect();
+
+    json!({
+        "ok": true,
+        "session_id": sid,
+        "assistant_mode": eff.assistant_mode,
+        "enabled": eff.skills.enabled,
+        "router_enabled": ov.skill_router_enabled.unwrap_or(eff.skills.router_enabled),
+        "light_mode_builtin_only": eff.skills.light_mode_builtin_only,
+        "skills_dir": eff.resolved_skills_dir().to_string_lossy(),
+        "skills": skills,
+        "tool_groups": tool_groups,
+        "missing_skill_suggestions": suggestions,
+        "curated_packs": CURATED_SKILL_PACKS,
+    })
+}
 
 async fn list_skills(
     State(ctx): State<RouterCtx>,
     Query(q): Query<StateQuery>,
 ) -> Json<Value> {
-    let reg = ctx.daemon.engine.discover_skills(q.session_id.as_deref());
-    let skills = reg.list_summaries();
-    let cfg = ctx.daemon.engine.config_snapshot();
-    Json(json!({
-        "ok": true,
-        "enabled": cfg.skills.enabled,
-        "skills_dir": cfg.resolved_skills_dir().to_string_lossy(),
-        "skills": skills,
-    }))
+    Json(build_skills_payload(&ctx, q.session_id.as_deref()))
 }
 
 async fn get_skill(
@@ -947,29 +1077,13 @@ async fn import_skill(
 
     match res {
         Ok(imported) => {
-            let mut auto_disabled = Vec::new();
-            if imported.len() > 5 {
-                let cfg_lock = ctx.daemon.engine.config_lock();
-                let _guard = cfg_lock.lock().expect("config save mutex");
-                let mut cfg = ctx.daemon.engine.config_snapshot();
-                for s in imported.iter().skip(5) {
-                    if !cfg.skills.disabled_skills.contains(&s.name) {
-                        cfg.skills.disabled_skills.push(s.name.clone());
-                        auto_disabled.push(s.name.clone());
-                    }
-                }
-                let _ = cfg.save_atomic(&ctx.daemon.config_path);
-                ctx.daemon.engine.update_config(cfg);
+            let mut payload = build_skills_payload(&ctx, q.session_id.as_deref());
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("imported_count".to_string(), json!(imported.len()));
+                obj.insert("imported".to_string(), json!(imported));
+                obj.insert("auto_disabled_count".to_string(), json!(0));
             }
-            let reg = ctx.daemon.engine.discover_skills(q.session_id.as_deref());
-            Json(json!({
-                "ok": true,
-                "imported_count": imported.len(),
-                "imported": imported,
-                "auto_disabled_count": auto_disabled.len(),
-                "skills": reg.list_summaries(),
-            }))
-            .into_response()
+            Json(payload).into_response()
         }
         Err(err) => api_error(StatusCode::BAD_REQUEST, err),
     }
@@ -997,8 +1111,7 @@ async fn toggle_skill(
         return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string());
     }
     ctx.daemon.engine.update_config(cfg);
-    let reg = ctx.daemon.engine.discover_skills(q.session_id.as_deref());
-    Json(json!({ "ok": true, "skills": reg.list_summaries() })).into_response()
+    Json(build_skills_payload(&ctx, q.session_id.as_deref())).into_response()
 }
 
 async fn delete_skill(
@@ -1008,11 +1121,58 @@ async fn delete_skill(
 ) -> Response {
     let skills_dir = ctx.daemon.engine.config_snapshot().resolved_skills_dir();
     match delete_user_skill(&name, &skills_dir) {
-        Ok(true) => {
-            let reg = ctx.daemon.engine.discover_skills(q.session_id.as_deref());
-            Json(json!({ "ok": true, "skills": reg.list_summaries() })).into_response()
-        }
+        Ok(true) => Json(build_skills_payload(&ctx, q.session_id.as_deref())).into_response(),
         Ok(false) => api_error(StatusCode::NOT_FOUND, format!("Skill '{name}' not found")),
+        Err(err) => api_error(StatusCode::BAD_REQUEST, err),
+    }
+}
+
+async fn pin_session_skill_route(
+    State(ctx): State<RouterCtx>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<PinSkillRequest>,
+) -> Response {
+    match ctx.daemon.engine.pin_session_skill(&id, &req.name, &req.mode) {
+        Ok(_) => Json(build_skills_payload(&ctx, Some(&id))).into_response(),
+        Err(err) => api_error(StatusCode::BAD_REQUEST, err),
+    }
+}
+
+async fn reset_session_skills_route(
+    State(ctx): State<RouterCtx>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match ctx.daemon.engine.reset_session_capabilities(&id) {
+        Ok(_) => Json(build_skills_payload(&ctx, Some(&id))).into_response(),
+        Err(err) => api_error(StatusCode::BAD_REQUEST, err),
+    }
+}
+
+async fn pin_session_tool_group_route(
+    State(ctx): State<RouterCtx>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<PinToolGroupRequest>,
+) -> Response {
+    let Some(group) = ToolGroup::parse_lossy(&req.group) else {
+        return api_error(StatusCode::BAD_REQUEST, format!("Unknown tool group '{}'", req.group));
+    };
+    match ctx.daemon.engine.pin_session_tool_group(&id, group, &req.mode) {
+        Ok(_) => Json(build_skills_payload(&ctx, Some(&id))).into_response(),
+        Err(err) => api_error(StatusCode::BAD_REQUEST, err),
+    }
+}
+
+async fn dismiss_skill_suggestion_route(
+    State(ctx): State<RouterCtx>,
+    AxumPath(id): AxumPath<String>,
+    Json(req): Json<DismissSuggestionRequest>,
+) -> Response {
+    match ctx
+        .daemon
+        .engine
+        .dismiss_skill_suggestion(&id, &req.suggested_name)
+    {
+        Ok(_) => Json(build_skills_payload(&ctx, Some(&id))).into_response(),
         Err(err) => api_error(StatusCode::BAD_REQUEST, err),
     }
 }
@@ -1110,12 +1270,14 @@ fn event_type_name(ev: &AgentEvent) -> &'static str {
         AgentEvent::ToolExecuting { .. } => "tool_executing",
         AgentEvent::ToolResult { .. } => "tool_result",
         AgentEvent::AskUser { .. } => "ask_user",
+        AgentEvent::UserSteered { .. } => "user_steered",
         AgentEvent::UserNotification { .. } => "user_notification",
         AgentEvent::AgentMessage { .. } => "agent_message",
         AgentEvent::SubtaskEvaluated { .. } => "subtask_evaluated",
         AgentEvent::ScratchpadUpdated { .. } => "scratchpad_updated",
         AgentEvent::ContextCompacted { .. } => "context_compacted",
         AgentEvent::SkillLoaded { .. } => "skill_loaded",
+        AgentEvent::CapabilitiesRouted { .. } => "capabilities_routed",
         AgentEvent::Interrupted { .. } => "interrupted",
         AgentEvent::Error { .. } => "error",
         AgentEvent::Complete { .. } => "complete",

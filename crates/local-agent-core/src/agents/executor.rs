@@ -2,10 +2,12 @@ use crate::context::{compute_safe_max_tokens, fit_messages_to_budget_with_offloa
 use crate::providers::{ChatRequest, LlmProvider};
 use crate::tools::{parse_tool_call_args, summarize_tool_result};
 use crate::types::{AgentEvent, ChatMessage, ProviderChunk, Subtask, ToolCall, UsageMetrics};
+use chrono::Utc;
 use futures_util::StreamExt;
 use serde_json::Value;
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -21,11 +23,62 @@ pub struct ToolRecord {
 pub struct ExecutionReport {
     pub subtask_id: Option<usize>,
     pub last_response: String,
+    /// Every non-empty assistant response emitted across turns in this execution.
+    pub assistant_turns: Vec<String>,
+    /// Any live user steering messages applied mid-loop during this execution.
+    pub user_steers: Vec<String>,
     pub tool_records: Vec<ToolRecord>,
     pub evidence_snippets: Vec<String>,
     pub provider_error: Option<String>,
     pub interrupted: bool,
     pub masked_observations: usize,
+}
+
+impl ExecutionReport {
+    /// Returns the substantive deliverable response for persistence & downstream consumers.
+    /// Prevents a brief post-steer/post-tool-rejection confirmation (e.g. "Understood, not saving.")
+    /// from erasing a much longer briefing/deliverable produced in an earlier turn of the same run.
+    pub fn deliverable_response(&self) -> String {
+        if self.assistant_turns.len() <= 1 {
+            return self.last_response.clone();
+        }
+        let last = self.assistant_turns.last().map(String::as_str).unwrap_or("");
+        let longest_earlier = self.assistant_turns[..self.assistant_turns.len() - 1]
+            .iter()
+            .max_by_key(|s| s.chars().count())
+            .map(String::as_str)
+            .unwrap_or("");
+        let last_len = last.chars().count();
+        let earlier_len = longest_earlier.chars().count();
+        // If an earlier turn produced substantive content (>= 400 chars and >= 2x the final ack),
+        // preserve both so neither CriticAgent nor session history loses the actual deliverable.
+        if earlier_len >= 400 && earlier_len >= last_len.saturating_mul(2) {
+            if last.trim().is_empty() {
+                longest_earlier.to_string()
+            } else {
+                format!("{}\n\n---\n\n{}", longest_earlier.trim(), last.trim())
+            }
+        } else {
+            self.last_response.clone()
+        }
+    }
+
+    /// Returns all non-empty assistant messages from this execution so CriticAgent sees
+    /// every turn (including prose written before a rejected tool call or live steer).
+    pub fn full_assistant_transcript(&self) -> String {
+        if self.assistant_turns.is_empty() {
+            return self.last_response.clone();
+        }
+        if self.assistant_turns.len() == 1 {
+            return self.assistant_turns[0].clone();
+        }
+        self.assistant_turns
+            .iter()
+            .enumerate()
+            .map(|(i, text)| format!("[Assistant Turn {}]\n{}", i + 1, text.trim()))
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
 }
 
 pub struct LoopOptions {
@@ -42,6 +95,8 @@ pub struct LoopOptions {
     pub tools: Vec<Value>,
     pub offload_dir: Option<PathBuf>,
     pub observation_offload_bytes: usize,
+    /// Live per-session steering queue drained between every tool turn (Light + Deep Mode).
+    pub redirect_queue: Option<Arc<Mutex<Vec<String>>>>,
 }
 
 /// Unified execution specialist powering both Light Assistant turns and Deep Mode subtasks.
@@ -65,6 +120,7 @@ impl ExecutorAgent {
         static_system_prompt: &str,
         tail_working_memory: Option<&str>,
         user_prompt: &str,
+        prior_attempt_context: Option<&str>,
         retry_guidance: Option<&str>,
         prior_conversation: &[ChatMessage],
         opts: LoopOptions,
@@ -81,7 +137,7 @@ impl ExecutorAgent {
         // KV-cache-friendly layout:
         // [0] Static immutable System prompt
         // [1..k] Sliding window of last 1-2 raw conversation turns
-        // [k+1] Dynamic tail <working_memory> + active user prompt (+ optional Critic retry feedback)
+        // [k+1] Dynamic tail <working_memory> + active user prompt (+ optional prior attempt & Critic feedback)
         let mut history = Vec::with_capacity(prior_conversation.len() + 3);
         history.push(ChatMessage::system(static_system_prompt));
         history.extend_from_slice(prior_conversation);
@@ -93,6 +149,14 @@ impl ExecutorAgent {
             active_parts.push(format!("<working_memory>\n{}\n</working_memory>", mem.trim()));
         }
         active_parts.push(user_prompt.to_string());
+        if let Some(prev) = prior_attempt_context
+            && !prev.trim().is_empty()
+        {
+            active_parts.push(format!(
+                "Your Previous Attempt (reuse gathered facts/draft instead of starting from scratch):\n{}",
+                prev.trim()
+            ));
+        }
         if let Some(guidance) = retry_guidance
             && !guidance.trim().is_empty()
         {
@@ -117,6 +181,7 @@ impl ExecutorAgent {
         subtask: &Subtask,
         prior_evidence: &[String],
         prior_conversation: &[ChatMessage],
+        prior_attempt_context: Option<&str>,
         retry_guidance: &str,
         opts: LoopOptions,
         event_tx: &mpsc::UnboundedSender<AgentEvent>,
@@ -158,6 +223,15 @@ impl ExecutorAgent {
                 task_lines.push(format!("- {e}"));
             }
         }
+        if let Some(prev) = prior_attempt_context
+            && !prev.trim().is_empty()
+        {
+            task_lines.push(String::new());
+            task_lines.push(format!(
+                "Your Previous Attempt on This Sub-Task (reuse gathered facts/draft instead of repeating tool calls unnecessarily):\n{}",
+                prev.trim()
+            ));
+        }
         if !retry_guidance.trim().is_empty() {
             task_lines.push(String::new());
             task_lines.push(
@@ -193,15 +267,31 @@ impl ExecutorAgent {
         E: FnMut(String),
     {
         let all_tools = opts.tools;
+        let redirect_queue = opts.redirect_queue;
         let mut tool_records = Vec::new();
         let mut evidence_snippets = Vec::new();
         let mut last_assistant_text = String::new();
+        let mut assistant_turns: Vec<String> = Vec::new();
+        let mut user_steers: Vec<String> = Vec::new();
         let mut last_turn_had_tools = false;
         let mut empty_recoveries = 0usize;
         let mut length_continuations = 0usize;
+        let mut steer_continuations = 0usize;
         let mut masked_observations = 0usize;
 
-        for turn in 0..opts.max_turns {
+        let drain_steers = |queue: &Option<Arc<Mutex<Vec<String>>>>| -> Option<String> {
+            let q = queue.as_ref()?;
+            let mut guard = q.lock().ok()?;
+            if guard.is_empty() {
+                return None;
+            }
+            let joined = guard.drain(..).collect::<Vec<_>>().join("\n");
+            let trimmed = joined.trim().to_string();
+            if trimmed.is_empty() { None } else { Some(trimmed) }
+        };
+
+        let mut turn = 0usize;
+        while turn < opts.max_turns + steer_continuations {
             if cancel.is_cancelled() {
                 if opts.emit_interrupted_event {
                     let _ = event_tx.send(AgentEvent::Interrupted {
@@ -211,6 +301,8 @@ impl ExecutorAgent {
                 return ExecutionReport {
                     subtask_id: opts.subtask_id,
                     last_response: last_assistant_text,
+                    assistant_turns,
+                    user_steers,
                     tool_records,
                     evidence_snippets,
                     provider_error: None,
@@ -219,9 +311,22 @@ impl ExecutorAgent {
                 };
             }
 
+            // Drain any live user steering queued BEFORE this LLM turn (immediate mid-loop steer!).
+            if let Some(steer) = drain_steers(&redirect_queue) {
+                user_steers.push(steer.clone());
+                let _ = event_tx.send(AgentEvent::UserSteered {
+                    message: steer.clone(),
+                    timestamp: Utc::now().to_rfc3339(),
+                });
+                history.push(ChatMessage::user(format!(
+                    "[LIVE USER STEERING — follow these instructions immediately]:\n{steer}"
+                )));
+            }
+
             if opts.emit_turn_start {
                 let _ = event_tx.send(AgentEvent::TurnStart { round: turn + 1 });
             }
+            turn += 1;
 
             let tools_opt = if all_tools.is_empty() {
                 None
@@ -331,6 +436,8 @@ impl ExecutorAgent {
                         return ExecutionReport {
                             subtask_id: opts.subtask_id,
                             last_response: last_assistant_text,
+                            assistant_turns,
+                            user_steers,
                             tool_records,
                             evidence_snippets,
                             provider_error: Some(error),
@@ -350,6 +457,8 @@ impl ExecutorAgent {
                 return ExecutionReport {
                     subtask_id: opts.subtask_id,
                     last_response: last_assistant_text,
+                    assistant_turns,
+                    user_steers,
                     tool_records,
                     evidence_snippets,
                     provider_error: None,
@@ -361,6 +470,7 @@ impl ExecutorAgent {
             let accumulated = current_text.trim().to_string();
             if !accumulated.is_empty() {
                 last_assistant_text = accumulated.clone();
+                assistant_turns.push(accumulated.clone());
             }
 
             if !tool_calls.is_empty() {
@@ -378,7 +488,7 @@ impl ExecutorAgent {
                     let result = run_tool(name.clone(), args.clone(), tc.clone()).await;
 
                     let mut ok_flag = result.get("ok").and_then(Value::as_bool).unwrap_or(false);
-                    if name == "run_command"
+                    if (name == "run_command" || name == "run_skill_script")
                         && ok_flag
                         && result.get("exit_code").and_then(Value::as_i64).unwrap_or(0) != 0
                     {
@@ -444,6 +554,22 @@ impl ExecutorAgent {
             } else {
                 last_turn_had_tools = false;
                 history.push(ChatMessage::assistant(accumulated));
+                // If user sent a live steering message while the final answer was streaming,
+                // honor it immediately with a follow-up turn instead of exiting!
+                if let Some(steer) = drain_steers(&redirect_queue)
+                    && steer_continuations < 3
+                {
+                    steer_continuations += 1;
+                    user_steers.push(steer.clone());
+                    let _ = event_tx.send(AgentEvent::UserSteered {
+                        message: steer.clone(),
+                        timestamp: Utc::now().to_rfc3339(),
+                    });
+                    history.push(ChatMessage::user(format!(
+                        "[LIVE USER STEERING — adjust your response/actions immediately]:\n{steer}"
+                    )));
+                    continue;
+                }
                 break;
             }
         }
@@ -457,6 +583,8 @@ impl ExecutorAgent {
             return ExecutionReport {
                 subtask_id: opts.subtask_id,
                 last_response: last_assistant_text,
+                assistant_turns,
+                user_steers,
                 tool_records,
                 evidence_snippets,
                 provider_error: None,
@@ -538,6 +666,8 @@ impl ExecutorAgent {
                         return ExecutionReport {
                             subtask_id: opts.subtask_id,
                             last_response: last_assistant_text,
+                            assistant_turns,
+                            user_steers,
                             tool_records,
                             evidence_snippets,
                             provider_error: Some(error),
@@ -557,6 +687,8 @@ impl ExecutorAgent {
                 return ExecutionReport {
                     subtask_id: opts.subtask_id,
                     last_response: last_assistant_text,
+                    assistant_turns,
+                    user_steers,
                     tool_records,
                     evidence_snippets,
                     provider_error: None,
@@ -566,13 +698,16 @@ impl ExecutorAgent {
             }
             let trimmed = synth_text.trim().to_string();
             if !trimmed.is_empty() {
-                last_assistant_text = trimmed;
+                last_assistant_text = trimmed.clone();
+                assistant_turns.push(trimmed);
             }
         }
 
         ExecutionReport {
             subtask_id: opts.subtask_id,
             last_response: last_assistant_text,
+            assistant_turns,
+            user_steers,
             tool_records,
             evidence_snippets,
             provider_error: None,

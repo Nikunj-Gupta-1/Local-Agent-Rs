@@ -22,11 +22,18 @@ import {
 import { api } from '../api';
 import {
   PROVIDER_META,
+  type AssistantMode,
+  type CuratedSkillPack,
   type LocalLockConflict,
+  type MissingSkillSuggestion,
   type PresenceSnapshot,
   type ProviderKind,
+  type SkillActivationState,
   type SkillDetail,
+  type SkillsListPayload,
   type SkillSummary,
+  type ToolGroup,
+  type ToolGroupView,
 } from '../types';
 
 function SimpleModalShell({
@@ -88,24 +95,71 @@ function SimpleModalShell({
   );
 }
 
+function activationBadge(state: SkillActivationState | undefined): {
+  label: string;
+  cls: string;
+} {
+  switch (state) {
+    case 'router_injected':
+      return {
+        label: 'Router · Injected ★',
+        cls: 'bg-indigo-500/20 text-indigo-700 dark:text-indigo-200 border border-indigo-500/35',
+      };
+    case 'router_ready':
+      return {
+        label: 'Router · Ready',
+        cls: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30',
+      };
+    case 'pinned_on':
+      return {
+        label: 'Pinned ON',
+        cls: 'bg-sky-500/20 text-sky-700 dark:text-sky-200 border border-sky-500/35',
+      };
+    case 'pinned_off':
+      return {
+        label: 'Pinned OFF',
+        cls: 'bg-rose-500/15 text-rose-600 dark:text-rose-300 border border-rose-500/30',
+      };
+    case 'builtin':
+      return {
+        label: 'Built-in',
+        cls: 'bg-teal-500/15 text-teal-700 dark:text-teal-300 border border-teal-500/30',
+      };
+    default:
+      return {
+        label: 'Off',
+        cls: 'bg-slate-200/80 dark:bg-slate-800 text-slate-500',
+      };
+  }
+}
+
 /* ============================================================================
- * 1. Local Agent Skills Manager Modal (`agentskills.io` SKILL.md + GitHub Packs)
+ * 1. Local Agent Skills & Capability Router Manager Modal (v1.6)
  * ========================================================================== */
 export function SkillsModal({
   sessionId,
   onClose,
   onInsertSkillCommand,
+  onDraftMissingSkill,
   onSkillsChanged,
 }: {
   sessionId: string;
   onClose: () => void;
   onInsertSkillCommand: (skillName: string) => void;
+  onDraftMissingSkill?: (suggestion: MissingSkillSuggestion) => void;
   onSkillsChanged: () => void;
 }) {
   const [skills, setSkills] = useState<SkillSummary[]>([]);
+  const [toolGroups, setToolGroups] = useState<ToolGroupView[]>([]);
+  const [suggestions, setSuggestions] = useState<MissingSkillSuggestion[]>([]);
+  const [curatedPacks, setCuratedPacks] = useState<CuratedSkillPack[]>([]);
+  const [assistantMode, setAssistantMode] = useState<AssistantMode>('light');
+  const [routerEnabled, setRouterEnabled] = useState(true);
   const [skillsDir, setSkillsDir] = useState('');
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'builtin' | 'pinned' | 'off'>('all');
+  const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [selectedName, setSelectedName] = useState<string | null>(null);
   const [detail, setDetail] = useState<SkillDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
@@ -115,13 +169,22 @@ export function SkillsModal({
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  function applyPayload(res: SkillsListPayload) {
+    setSkills(res.skills ?? []);
+    setSkillsDir(res.skills_dir ?? '');
+    if (res.assistant_mode) setAssistantMode(res.assistant_mode);
+    if (typeof res.router_enabled === 'boolean') setRouterEnabled(res.router_enabled);
+    if (res.tool_groups) setToolGroups(res.tool_groups);
+    if (res.missing_skill_suggestions) setSuggestions(res.missing_skill_suggestions);
+    if (res.curated_packs) setCuratedPacks(res.curated_packs);
+  }
+
   async function loadSkills() {
     setLoading(true);
     setError(null);
     try {
       const res = await api.listSkills(sessionId);
-      setSkills(res.skills);
-      setSkillsDir(res.skills_dir);
+      applyPayload(res);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to load skills');
     } finally {
@@ -148,14 +211,47 @@ export function SkillsModal({
     }
   }
 
-  async function handleToggle(s: SkillSummary) {
+  async function handlePinSkill(name: string, mode: 'on' | 'off' | 'auto') {
     setError(null);
     try {
-      const res = await api.toggleSkill(s.name, !s.enabled, sessionId);
-      setSkills(res.skills);
+      const res = await api.pinSessionSkill(sessionId, name, mode);
+      applyPayload(res);
       onSkillsChanged();
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Toggle failed');
+      setError(e instanceof Error ? e.message : 'Skill update failed');
+    }
+  }
+
+  async function handleResetAllPins() {
+    setError(null);
+    try {
+      const res = await api.resetSessionSkills(sessionId);
+      applyPayload(res);
+      setNotice('Reset all session skill & tool-group pins back to Auto.');
+      onSkillsChanged();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Reset failed');
+    }
+  }
+
+  async function handlePinToolGroup(group: ToolGroup, mode: 'on' | 'off' | 'auto') {
+    setError(null);
+    try {
+      const res = await api.pinSessionToolGroup(sessionId, group, mode);
+      applyPayload(res);
+      onSkillsChanged();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Tool group update failed');
+    }
+  }
+
+  async function handleDismissSuggestion(name: string) {
+    try {
+      const res = await api.dismissSkillSuggestion(sessionId, name);
+      applyPayload(res);
+      onSkillsChanged();
+    } catch {
+      // ignore
     }
   }
 
@@ -164,7 +260,7 @@ export function SkillsModal({
     setError(null);
     try {
       const res = await api.deleteSkill(name, sessionId);
-      setSkills(res.skills);
+      applyPayload(res);
       if (selectedName === name) {
         setSelectedName(null);
         setDetail(null);
@@ -184,13 +280,9 @@ export function SkillsModal({
     setNotice(null);
     try {
       const res = await api.importSkill(src, sessionId);
-      setSkills(res.skills);
+      applyPayload(res);
       setImportSrc('');
-      const autoMsg =
-        res.auto_disabled_count > 0
-          ? ` (${res.auto_disabled_count} extras auto-disabled to keep startup prompt compact — toggle any ON below)`
-          : '';
-      setNotice(`Imported ${res.imported_count} skill(s)${autoMsg}`);
+      setNotice(`Imported ${res.imported_count} skill(s) into your local library.`);
       onSkillsChanged();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Import failed');
@@ -199,52 +291,210 @@ export function SkillsModal({
     }
   }
 
+  const categories = useMemo(() => {
+    const set = new Set<string>();
+    for (const s of skills) {
+      if (s.category) set.add(s.category);
+    }
+    return ['all', ...Array.from(set).sort()];
+  }, [skills]);
+
   const filtered = useMemo(() => {
     const q = filter.trim().toLowerCase();
-    if (!q) return skills;
-    return skills.filter(
-      (s) =>
+    return skills.filter((s) => {
+      const st = s.activation_state ?? (s.enabled ? 'router_ready' : 'off');
+      if (statusFilter === 'active' && (st === 'off' || st === 'pinned_off')) return false;
+      if (statusFilter === 'builtin' && s.source !== 'builtin') return false;
+      if (statusFilter === 'pinned' && st !== 'pinned_on' && st !== 'pinned_off') return false;
+      if (statusFilter === 'off' && st !== 'off' && st !== 'pinned_off') return false;
+      if (categoryFilter !== 'all' && (s.category ?? '') !== categoryFilter) return false;
+      if (!q) return true;
+      return (
         s.name.toLowerCase().includes(q) ||
         s.description.toLowerCase().includes(q) ||
-        s.source.toLowerCase().includes(q)
-    );
-  }, [skills, filter]);
+        s.source.toLowerCase().includes(q) ||
+        (s.category ?? '').toLowerCase().includes(q)
+      );
+    });
+  }, [skills, filter, statusFilter, categoryFilter]);
 
-  const enabledCount = skills.filter((s) => s.enabled).length;
+  const activeCount = skills.filter((s) => {
+    const st = s.activation_state;
+    return st && st !== 'off' && st !== 'pinned_off';
+  }).length;
 
   return (
     <SimpleModalShell
-      title="Local Agent Skills (SKILL.md)"
-      subtitle={`${enabledCount}/${skills.length} enabled · Folder: ${skillsDir || '~/.local-agent/skills'}`}
+      title="Local Agent Skills & Capability Router"
+      subtitle={`${activeCount} active in session · ${skills.length} installed · ${skillsDir || '~/.local-agent/skills'}`}
       icon={<BookOpen className="w-4 h-4" />}
       onClose={onClose}
       wide
     >
-      <div className="space-y-4 text-xs">
-        {/* GitHub / Local Folder Importer */}
+      <div className="space-y-3.5 text-xs">
+        {/* Session Mode & Router Status Banner */}
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/70 px-3 py-2.5 flex items-center justify-between gap-2 flex-wrap">
+          <div className="text-[11px] text-slate-600 dark:text-slate-300">
+            {assistantMode === 'deep' ? (
+              <span>
+                <span className="font-semibold text-indigo-600 dark:text-indigo-300">
+                  Deep Mode {routerEnabled ? 'Capability Router ON' : 'Router Paused'}:
+                </span>{' '}
+                Automatically selects skills &amp; on-demand tools per prompt and after compaction.
+                Manual pins always win.
+              </span>
+            ) : (
+              <span>
+                <span className="font-semibold text-teal-600 dark:text-teal-300">Light Mode:</span>{' '}
+                Defaults to built-in skills only (including <code>windows-terminal</code>). Pin any
+                skill ON below to override for this session.
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={handleResetAllPins}
+            className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 hover:border-indigo-400 text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+          >
+            <RefreshCw className="w-3 h-3" /> Reset Pins to Auto
+          </button>
+        </div>
+
+        {/* Missing Skill Suggestions (from Post-Compaction Router) */}
+        {suggestions.length > 0 && (
+          <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 space-y-2">
+            <div className="font-semibold text-amber-700 dark:text-amber-300 flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5" />
+              Router Suggested Missing Skill(s)
+            </div>
+            {suggestions.map((sug) => (
+              <div
+                key={sug.suggested_name}
+                className="flex items-center justify-between gap-2 flex-wrap bg-white/70 dark:bg-slate-950/60 rounded-lg px-2.5 py-2"
+              >
+                <div className="min-w-0">
+                  <span className="font-mono font-semibold">{sug.suggested_name}</span>
+                  <span className="text-slate-500 dark:text-slate-400 ml-1.5">— {sug.reason}</span>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {onDraftMissingSkill && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onDraftMissingSkill(sug);
+                        onClose();
+                      }}
+                      className="px-2 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[10px] font-semibold cursor-pointer"
+                    >
+                      Draft Skill
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => handleDismissSuggestion(sug.suggested_name)}
+                    className="px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-700 text-[10px] cursor-pointer"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* On-Demand Tool Groups (Session-scoped) */}
+        {toolGroups.length > 0 && (
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3 space-y-2">
+            <div className="font-semibold text-slate-700 dark:text-slate-200 text-[11px]">
+              On-Demand Tool Groups (Core file/edit/search/shell/web/skill tools are always ON)
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {toolGroups.map((tg) => (
+                <div
+                  key={tg.id}
+                  className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 px-2.5 py-2 flex items-center justify-between gap-2"
+                >
+                  <div className="min-w-0">
+                    <div className="font-medium text-[11px] flex items-center gap-1.5">
+                      <span>{tg.label}</span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[9px] font-semibold uppercase ${
+                          tg.state === 'router_on'
+                            ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-300'
+                            : tg.state === 'pinned_on'
+                              ? 'bg-sky-500/20 text-sky-600 dark:text-sky-300'
+                              : tg.state === 'pinned_off'
+                                ? 'bg-rose-500/15 text-rose-500'
+                                : 'bg-slate-200 dark:bg-slate-800 text-slate-500'
+                        }`}
+                      >
+                        {tg.state.replace('_', ' ')}
+                      </span>
+                    </div>
+                    <div className="text-[10px] text-slate-500 truncate">{tg.description}</div>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {(['auto', 'on', 'off'] as const).map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => handlePinToolGroup(tg.id, m)}
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-medium cursor-pointer border ${
+                          (m === 'on' && tg.state === 'pinned_on') ||
+                          (m === 'off' && tg.state === 'pinned_off') ||
+                          (m === 'auto' &&
+                            tg.state !== 'pinned_on' &&
+                            tg.state !== 'pinned_off')
+                            ? 'border-indigo-500 bg-indigo-500/15 text-indigo-600 dark:text-indigo-300'
+                            : 'border-slate-300 dark:border-slate-700 text-slate-500'
+                        }`}
+                      >
+                        {m === 'auto' ? 'Auto' : m.toUpperCase()}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* GitHub / Curated Packs Importer */}
         <div className="rounded-xl border border-indigo-500/25 bg-indigo-500/5 p-3 space-y-2.5">
           <div className="flex items-center justify-between flex-wrap gap-2">
             <div className="font-semibold text-indigo-600 dark:text-indigo-300 flex items-center gap-1.5">
               <Download className="w-3.5 h-3.5" />
-              Import Skills from GitHub Repo or Local Folder
+              Import Curated Packs, GitHub Repo, or Local Folder
             </div>
             <div className="flex flex-wrap gap-1.5">
-              <button
-                type="button"
-                disabled={importing}
-                onClick={() => handleImport('https://github.com/anthropics/skills')}
-                className="px-2 py-1 rounded-lg bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:border-indigo-400 text-[11px] cursor-pointer disabled:opacity-50"
-              >
-                + anthropics/skills
-              </button>
-              <button
-                type="button"
-                disabled={importing}
-                onClick={() => handleImport('https://github.com/obra/superpowers')}
-                className="px-2 py-1 rounded-lg bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:border-indigo-400 text-[11px] cursor-pointer disabled:opacity-50"
-              >
-                + obra/superpowers
-              </button>
+              {(curatedPacks.length > 0
+                ? curatedPacks
+                : [
+                    {
+                      id: 'anthropic',
+                      label: 'anthropics/skills',
+                      source: 'anthropics/skills',
+                      description: '',
+                    },
+                    {
+                      id: 'superpowers',
+                      label: 'obra/superpowers',
+                      source: 'obra/superpowers',
+                      description: '',
+                    },
+                  ]
+              ).map((pk) => (
+                <button
+                  key={pk.id}
+                  type="button"
+                  disabled={importing}
+                  title={pk.description || pk.source}
+                  onClick={() => handleImport(pk.source)}
+                  className="px-2 py-1 rounded-lg bg-white/80 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:border-indigo-400 text-[10px] cursor-pointer disabled:opacity-50"
+                >
+                  + {pk.label}
+                </button>
+              ))}
             </div>
           </div>
           <div className="flex flex-col sm:flex-row gap-2">
@@ -254,7 +504,7 @@ export function SkillsModal({
               onKeyDown={(e) => {
                 if (e.key === 'Enter') handleImport();
               }}
-              placeholder="https://github.com/owner/repo  or  C:\path\to\skill-folder"
+              placeholder="owner/repo  or  https://github.com/owner/repo  or  C:\path\to\skill"
               className="flex-1 px-3 py-2 rounded-xl bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono text-xs"
             />
             <button
@@ -263,14 +513,14 @@ export function SkillsModal({
               onClick={() => handleImport()}
               className="min-h-10 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
             >
-              {importing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+              {importing ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Download className="w-3.5 h-3.5" />
+              )}
               {importing ? 'Importing…' : 'Import'}
             </button>
           </div>
-          <p className="text-[11px] text-slate-500">
-            Supports single skills and large multi-skill packs (`agentskills.io` `SKILL.md` standard).
-            Only enabled skills&apos; 1-line descriptions appear in the prompt; full instructions load on demand.
-          </p>
         </div>
 
         {notice && (
@@ -284,20 +534,58 @@ export function SkillsModal({
           </div>
         )}
 
-        {/* Filter + Split View */}
-        <div className="relative">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            value={filter}
-            onChange={(e) => setFilter(e.target.value)}
-            placeholder="Filter installed skills by name, description, or source..."
-            className="w-full pl-9 pr-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs"
-          />
+        {/* Search + Status Pills + Category Filter */}
+        <div className="flex flex-col sm:flex-row gap-2">
+          <div className="relative flex-1">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+              placeholder={`Search ${skills.length} skills by name, description, or category...`}
+              className="w-full pl-9 pr-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs"
+            />
+          </div>
+          <select
+            value={categoryFilter}
+            onChange={(e) => setCategoryFilter(e.target.value)}
+            className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs"
+          >
+            {categories.map((cat) => (
+              <option key={cat} value={cat}>
+                {cat === 'all' ? 'All Categories' : cat}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="flex flex-wrap gap-1.5">
+          {(
+            [
+              ['all', `All (${skills.length})`],
+              ['active', `Active (${activeCount})`],
+              ['builtin', 'Built-in'],
+              ['pinned', 'Pinned'],
+              ['off', 'Off'],
+            ] as const
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setStatusFilter(key)}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer border ${
+                statusFilter === key
+                  ? 'border-indigo-500 bg-indigo-500/15 text-indigo-600 dark:text-indigo-300'
+                  : 'border-slate-200 dark:border-slate-800 text-slate-500 hover:border-slate-400'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5">
           {/* Skills list */}
-          <div className="space-y-2 max-h-[48dvh] overflow-y-auto pr-1">
+          <div className="space-y-2 max-h-[44dvh] overflow-y-auto pr-1">
             {loading ? (
               <div className="py-10 flex items-center justify-center gap-2 text-slate-500">
                 <Loader2 className="w-4 h-4 animate-spin" /> Loading skills...
@@ -305,89 +593,112 @@ export function SkillsModal({
             ) : filtered.length === 0 ? (
               <div className="py-10 text-center text-slate-500">No matching skills found.</div>
             ) : (
-              filtered.map((s) => (
-                <div
-                  key={`${s.source}:${s.name}`}
-                  className={`rounded-xl border p-3 transition ${
-                    selectedName === s.name
-                      ? 'border-indigo-500 bg-indigo-500/5'
-                      : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60'
-                  }`}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <button
-                      type="button"
-                      onClick={() => inspectSkill(s.name)}
-                      className="flex-1 min-w-0 text-left cursor-pointer"
-                    >
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        <span className="font-mono font-semibold text-slate-900 dark:text-white">
-                          {s.name}
-                        </span>
-                        <span className="px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-[10px] text-slate-600 dark:text-slate-300">
-                          {s.source}
-                        </span>
-                        {s.has_scripts && (
-                          <span
-                            className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-600 dark:text-amber-300 text-[10px] flex items-center gap-0.5"
-                            title="Contains helper scripts (HITL approval still required to execute)"
-                          >
-                            <Terminal className="w-2.5 h-2.5" /> scripts
+              filtered.map((s) => {
+                const badge = activationBadge(s.activation_state);
+                const isPinnedOn = s.activation_state === 'pinned_on';
+                const isPinnedOff = s.activation_state === 'pinned_off';
+                return (
+                  <div
+                    key={`${s.source}:${s.name}`}
+                    className={`rounded-xl border p-3 transition ${
+                      selectedName === s.name
+                        ? 'border-indigo-500 bg-indigo-500/5'
+                        : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => inspectSkill(s.name)}
+                        className="flex-1 min-w-0 text-left cursor-pointer"
+                      >
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                            {s.name}
                           </span>
-                        )}
-                        {s.has_references && (
-                          <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-600 dark:text-sky-300 text-[10px] flex items-center gap-0.5">
-                            <FileText className="w-2.5 h-2.5" /> refs
+                          <span className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${badge.cls}`}>
+                            {badge.label}
                           </span>
-                        )}
-                      </div>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 line-clamp-2">
-                        {s.description}
-                      </p>
-                    </button>
+                          {s.category && s.category !== 'Built-in' && (
+                            <span className="px-1.5 py-0.5 rounded bg-slate-200/70 dark:bg-slate-800 text-[10px] text-slate-600 dark:text-slate-300">
+                              {s.category}
+                            </span>
+                          )}
+                          {s.has_scripts && (
+                            <span
+                              className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-600 dark:text-amber-300 text-[10px] flex items-center gap-0.5"
+                              title="Runnable via run_skill_script (HITL-gated)"
+                            >
+                              <Terminal className="w-2.5 h-2.5" /> scripts
+                            </span>
+                          )}
+                          {s.has_references && (
+                            <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-600 dark:text-sky-300 text-[10px] flex items-center gap-0.5">
+                              <FileText className="w-2.5 h-2.5" /> refs
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 line-clamp-2">
+                          {s.description}
+                        </p>
+                      </button>
 
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onInsertSkillCommand(s.name);
-                          onClose();
-                        }}
-                        className="px-2 py-1 rounded-lg border border-indigo-500/35 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-500/10 text-[10px] font-medium cursor-pointer"
-                        title={`Insert /skill ${s.name} into composer`}
-                      >
-                        Use
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleToggle(s)}
-                        className={`px-2 py-1 rounded-lg text-[10px] font-semibold cursor-pointer ${
-                          s.enabled
-                            ? 'bg-emerald-500/20 text-emerald-600 dark:text-emerald-300'
-                            : 'bg-slate-200 dark:bg-slate-800 text-slate-500'
-                        }`}
-                      >
-                        {s.enabled ? 'ON' : 'OFF'}
-                      </button>
-                      {s.source === 'global' && (
+                      <div className="flex items-center gap-1 shrink-0">
                         <button
                           type="button"
-                          onClick={() => handleDelete(s.name)}
-                          className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer"
-                          title="Delete skill"
+                          onClick={() => {
+                            onInsertSkillCommand(s.name);
+                            onClose();
+                          }}
+                          className="px-2 py-1 rounded-lg border border-indigo-500/35 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-500/10 text-[10px] font-medium cursor-pointer"
+                          title={`Insert /skill ${s.name} into composer`}
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
+                          Use
                         </button>
-                      )}
+                        <button
+                          type="button"
+                          onClick={() => handlePinSkill(s.name, isPinnedOn ? 'auto' : 'on')}
+                          className={`px-1.5 py-1 rounded-lg text-[10px] font-semibold cursor-pointer ${
+                            isPinnedOn
+                              ? 'bg-sky-500/25 text-sky-600 dark:text-sky-200'
+                              : 'bg-slate-200 dark:bg-slate-800 text-slate-500 hover:text-slate-800 dark:hover:text-white'
+                          }`}
+                          title={isPinnedOn ? 'Reset to Auto' : 'Pin ON for this session'}
+                        >
+                          ON
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handlePinSkill(s.name, isPinnedOff ? 'auto' : 'off')}
+                          className={`px-1.5 py-1 rounded-lg text-[10px] font-semibold cursor-pointer ${
+                            isPinnedOff
+                              ? 'bg-rose-500/25 text-rose-600 dark:text-rose-200'
+                              : 'bg-slate-200 dark:bg-slate-800 text-slate-500 hover:text-slate-800 dark:hover:text-white'
+                          }`}
+                          title={isPinnedOff ? 'Reset to Auto' : 'Pin OFF for this session'}
+                        >
+                          OFF
+                        </button>
+                        {s.source === 'global' && (
+                          <button
+                            type="button"
+                            onClick={() => handleDelete(s.name)}
+                            className="p-1.5 rounded-lg text-slate-400 hover:text-rose-500 hover:bg-rose-500/10 cursor-pointer"
+                            title="Delete skill"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
 
           {/* Skill Detail Inspector */}
-          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/70 p-3.5 max-h-[48dvh] overflow-y-auto">
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/70 p-3.5 max-h-[44dvh] overflow-y-auto">
             {loadingDetail ? (
               <div className="py-10 flex items-center justify-center gap-2 text-slate-500">
                 <Loader2 className="w-4 h-4 animate-spin" /> Loading SKILL.md...
@@ -414,7 +725,7 @@ export function SkillsModal({
                 )}
                 {detail.scripts.length > 0 && (
                   <div className="text-[11px] text-amber-500">
-                    <span className="font-semibold">Scripts (HITL-gated): </span>
+                    <span className="font-semibold">Scripts (via run_skill_script): </span>
                     <span className="font-mono">{detail.scripts.join(', ')}</span>
                   </div>
                 )}

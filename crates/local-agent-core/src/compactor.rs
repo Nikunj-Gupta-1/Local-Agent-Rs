@@ -1,4 +1,6 @@
+use crate::agents::critic::clip_head_and_tail;
 use crate::agents::planner::extract_json_object;
+use crate::context::{compute_safe_max_tokens, estimate_request_tokens};
 use crate::providers::{ChatRequest, LlmProvider};
 use crate::types::{ChatMessage, ProviderChunk};
 use futures_util::StreamExt;
@@ -87,14 +89,16 @@ impl ContextCompactor {
         user_prompt: &str,
         assistant_response: &str,
         evidence_snippets: &[String],
+        context_window: usize,
         cancel: &CancellationToken,
     ) -> CompactionDelta {
         if cancel.is_cancelled() {
             return CompactionDelta::default();
         }
 
+        let resp_budget = if context_window <= 8_192 { 3_000 } else { 6_000 };
         let prompt_clip: String = user_prompt.trim().chars().take(1_200).collect();
-        let resp_clip: String = assistant_response.trim().chars().take(2_400).collect();
+        let resp_clip = clip_head_and_tail(assistant_response.trim(), resp_budget);
         let ev_block = if evidence_snippets.is_empty() {
             "(no tools called)".to_string()
         } else {
@@ -138,15 +142,19 @@ impl ContextCompactor {
             pinned_block,
         );
 
+        let messages = vec![
+            ChatMessage::system(COMPACTOR_SYSTEM_PROMPT),
+            ChatMessage::user(user_msg.clone()),
+        ];
+        let est_tokens = estimate_request_tokens(&messages, None);
+        let safe_max = compute_safe_max_tokens(est_tokens, context_window, Some(2_048), 256, 256);
+
         let req = ChatRequest {
-            messages: vec![
-                ChatMessage::system(COMPACTOR_SYSTEM_PROMPT),
-                ChatMessage::user(user_msg),
-            ],
+            messages,
             tools: None,
             temperature: 0.1,
             enable_thinking: false,
-            max_tokens: Some(900),
+            max_tokens: Some(safe_max),
         };
 
         let mut full_text = String::new();
@@ -169,6 +177,48 @@ impl ContextCompactor {
 
         if let Some(delta) = parse_compaction_delta(&full_text) {
             return delta;
+        }
+
+        // One fast JSON-repair retry before falling back to deterministic summary.
+        if !cancel.is_cancelled() {
+            let repair_msgs = vec![
+                ChatMessage::system(COMPACTOR_SYSTEM_PROMPT),
+                ChatMessage::user(format!(
+                    "{user_msg}\n\nIMPORTANT: Your previous output could not be parsed as JSON. \
+                     Return ONLY a single compact, valid JSON object with keys \
+                     \"rolling_summary\", \"continuity_ledger\", and \"new_pinned_facts\" (no markdown prose)."
+                )),
+            ];
+            let repair_est = estimate_request_tokens(&repair_msgs, None);
+            let repair_max =
+                compute_safe_max_tokens(repair_est, context_window, Some(2_048), 256, 256);
+            let repair_req = ChatRequest {
+                messages: repair_msgs,
+                tools: None,
+                temperature: 0.0,
+                enable_thinking: false,
+                max_tokens: Some(repair_max),
+            };
+            let mut retry_text = String::new();
+            let mut retry_stream = provider.chat_stream(repair_req, cancel.clone());
+            while let Some(chunk) = retry_stream.next().await {
+                if cancel.is_cancelled() {
+                    return CompactionDelta::default();
+                }
+                match chunk {
+                    ProviderChunk::Token { content } => retry_text.push_str(&content),
+                    ProviderChunk::Done { content, .. }
+                        if retry_text.is_empty() && !content.is_empty() =>
+                    {
+                        retry_text = content;
+                    }
+                    ProviderChunk::Error { .. } => break,
+                    _ => {}
+                }
+            }
+            if let Some(delta) = parse_compaction_delta(&retry_text) {
+                return delta;
+            }
         }
 
         // Deterministic fallback if small model fails JSON output

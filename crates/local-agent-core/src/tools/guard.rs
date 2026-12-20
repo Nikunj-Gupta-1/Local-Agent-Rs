@@ -6,10 +6,20 @@ use thiserror::Error;
 pub enum GuardError {
     #[error("No workspace roots configured")]
     NoRoots,
-    #[error("Path '{path}' is outside allowed workspace roots: {roots:?}")]
+    #[error("Path '{path}' is outside allowed workspace roots ({})", format_roots_brief(roots))]
     OutsideRoots { path: String, roots: Vec<String> },
     #[error("Invalid path traversal in '{0}'")]
     InvalidTraversal(String),
+}
+
+fn format_roots_brief(roots: &[String]) -> String {
+    if roots.len() <= 3 {
+        roots.join(", ")
+    } else {
+        let head = roots[..2].join(", ");
+        let extra = roots.len() - 2;
+        format!("{head} (+{extra} read-only skill/observation dirs)")
+    }
 }
 
 /// Strip Windows extended-length verbatim path prefixes (`\\?\C:\...` -> `C:\...`,
@@ -259,5 +269,15 @@ mod tests {
                 guarded.display()
             );
         }
+
+        // Verify OutsideRoots error stays compact even when 150+ skill read_roots are attached
+        let many_roots: Vec<String> = (0..155).map(|i| format!(r"C:\skills\skill_{i}")).collect();
+        let err = GuardError::OutsideRoots {
+            path: r"C:\Windows\System32\drivers\etc\hosts".into(),
+            roots: many_roots,
+        };
+        let msg = err.to_string();
+        assert!(msg.len() < 300, "OutsideRoots message must stay compact, got {} bytes: {msg}", msg.len());
+        assert!(msg.contains("+153 read-only skill/observation dirs"));
     }
 }
