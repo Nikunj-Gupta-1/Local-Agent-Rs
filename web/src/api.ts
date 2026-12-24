@@ -1,5 +1,7 @@
 import type {
   AgentEvent,
+  ArtifactRecord,
+  AttachmentRef,
   AuthStatus,
   BrowseResponse,
   ConnectionTestResult,
@@ -10,6 +12,8 @@ import type {
   MemoryItem,
   PresenceSnapshot,
   ProviderKind,
+  ScheduleRecord,
+  ScheduleRunRecord,
   ServerInfo,
   SessionOverrides,
   SessionRecord,
@@ -19,6 +23,7 @@ import type {
   SkillSummary,
   ToolGroup,
   TreeNode,
+  VoiceStatus,
   WebSearchBackend,
 } from './types';
 
@@ -471,6 +476,185 @@ export const api = {
     });
   },
 
+  // ── v2.0 Streaming Uploads, Commentable Artifacts, Schedules & Voice ──
+  async uploadFiles(
+    sessionId: string,
+    files: File[]
+  ): Promise<{ ok: boolean; count: number; attachments: AttachmentRef[] }> {
+    const fd = new FormData();
+    for (const f of files) {
+      fd.append('file', f, f.name);
+    }
+    const resp = await fetch(`/v1/sessions/${encodeURIComponent(sessionId)}/uploads`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      body: fd,
+    });
+    if (resp.status === 401) throw new AuthError('Unauthorized');
+    if (!resp.ok) {
+      const txt = await resp.text();
+      let msg = `Upload failed (HTTP ${resp.status})`;
+      try {
+        msg = (JSON.parse(txt) as { error?: string }).error || msg;
+      } catch {
+        if (txt) msg = txt;
+      }
+      throw new Error(msg);
+    }
+    return resp.json();
+  },
+
+  listUploads(sessionId: string): Promise<{ ok: boolean; attachments: AttachmentRef[] }> {
+    return apiJson(`/v1/sessions/${encodeURIComponent(sessionId)}/uploads`);
+  },
+
+  deleteUpload(sessionId: string, uploadId: string): Promise<{ ok: boolean }> {
+    return apiJson(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/uploads/${encodeURIComponent(uploadId)}`,
+      { method: 'DELETE' }
+    );
+  },
+
+  copyUploadToWorkspace(
+    sessionId: string,
+    uploadId: string
+  ): Promise<{ ok: boolean; destination: string; bytes: number }> {
+    return apiJson(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/uploads/${encodeURIComponent(uploadId)}/copy-to-workspace`,
+      { method: 'POST' }
+    );
+  },
+
+  listArtifacts(sessionId: string): Promise<{ ok: boolean; artifacts: ArtifactRecord[] }> {
+    return apiJson(`/v1/sessions/${encodeURIComponent(sessionId)}/artifacts`);
+  },
+
+  createArtifact(
+    sessionId: string,
+    body: { title: string; kind?: string; content: string }
+  ): Promise<{ ok: boolean; artifact: ArtifactRecord }> {
+    return apiJson(`/v1/sessions/${encodeURIComponent(sessionId)}/artifacts`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  },
+
+  reviewArtifact(
+    sessionId: string,
+    artifactId: string,
+    body: {
+      comments: Array<{ quote: string; comment: string }>;
+      approved: boolean;
+      general_note?: string;
+    }
+  ): Promise<{ ok: boolean; artifact: ArtifactRecord; review_prompt: string }> {
+    return apiJson(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/artifacts/${encodeURIComponent(artifactId)}/review`,
+      { method: 'POST', body: JSON.stringify(body) }
+    );
+  },
+
+  deleteArtifact(sessionId: string, artifactId: string): Promise<{ ok: boolean }> {
+    return apiJson(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/artifacts/${encodeURIComponent(artifactId)}`,
+      { method: 'DELETE' }
+    );
+  },
+
+  listSchedules(): Promise<{ ok: boolean; schedules: ScheduleRecord[] }> {
+    return apiJson('/v1/schedules');
+  },
+
+  createSchedule(body: {
+    name: string;
+    prompt: string;
+    trigger_kind: 'cron' | 'once';
+    cron_expr?: string;
+    run_at_utc?: string;
+    assistant_mode?: 'light' | 'deep';
+    web_enabled?: boolean;
+    allow_writes?: boolean;
+    reuse_session?: boolean;
+  }): Promise<{ ok: boolean; schedule: ScheduleRecord }> {
+    return apiJson('/v1/schedules', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  },
+
+  patchSchedule(
+    id: string,
+    body: { enabled?: boolean; allow_writes?: boolean }
+  ): Promise<{ ok: boolean; schedule: ScheduleRecord }> {
+    return apiJson(`/v1/schedules/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
+  },
+
+  deleteSchedule(id: string): Promise<{ ok: boolean }> {
+    return apiJson(`/v1/schedules/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+
+  listScheduleRuns(id: string): Promise<{ ok: boolean; runs: ScheduleRunRecord[] }> {
+    return apiJson(`/v1/schedules/${encodeURIComponent(id)}/runs`);
+  },
+
+  runScheduleNow(id: string): Promise<{ ok: boolean; triggered: string }> {
+    return apiJson(`/v1/schedules/${encodeURIComponent(id)}/run-now`, { method: 'POST' });
+  },
+
+  voiceStatus(): Promise<{ ok: boolean; voice: VoiceStatus }> {
+    return apiJson('/v1/voice/status');
+  },
+
+  async voiceTranscribe(blob: Blob, filename = 'recording.webm'): Promise<{ ok: boolean; text: string }> {
+    const resp = await fetch('/v1/voice/transcribe', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': blob.type || 'audio/webm',
+        'X-Audio-Filename': filename,
+      },
+      body: blob,
+    });
+    if (resp.status === 401) throw new AuthError('Unauthorized');
+    const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
+    if (!resp.ok || !data.ok) {
+      throw new Error(data.error || `Transcription failed (HTTP ${resp.status})`);
+    }
+    return data;
+  },
+
+  async voiceSpeak(
+    text: string,
+    opts?: { voice?: string; speed?: number; signal?: AbortSignal }
+  ): Promise<Blob> {
+    const resp = await fetch('/v1/voice/speak', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text,
+        voice: opts?.voice,
+        speed: opts?.speed,
+      }),
+      signal: opts?.signal,
+    });
+    if (resp.status === 401) throw new AuthError('Unauthorized');
+    if (!resp.ok) {
+      const txt = await resp.text();
+      let msg = `TTS failed (HTTP ${resp.status})`;
+      try {
+        msg = (JSON.parse(txt) as { error?: string }).error || msg;
+      } catch {
+        if (txt) msg = txt;
+      }
+      throw new Error(msg);
+    }
+    return resp.blob();
+  },
+
   /**
    * Stream an agent run via strict incremental UTF-8 TextDecoder (zero UTF-8 mojibake across chunks).
    */
@@ -479,7 +663,8 @@ export const api = {
     sessionId: string | undefined,
     clientId: string | undefined,
     onEvent: (ev: AgentEvent) => void,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    attachments?: AttachmentRef[]
   ): Promise<void> {
     const resp = await fetch('/v1/runs', {
       method: 'POST',
@@ -488,7 +673,12 @@ export const api = {
         'Content-Type': 'application/json',
         Accept: 'text/event-stream',
       },
-      body: JSON.stringify({ prompt, session_id: sessionId, client_id: clientId }),
+      body: JSON.stringify({
+        prompt,
+        session_id: sessionId,
+        client_id: clientId,
+        attachments: attachments && attachments.length > 0 ? attachments : undefined,
+      }),
       signal,
     });
 

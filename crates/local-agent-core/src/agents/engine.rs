@@ -3,6 +3,7 @@ use crate::agents::critic::{clip_head_and_tail, CriticAgent, CriticContext};
 use crate::agents::executor::{ExecutorAgent, LoopOptions};
 use crate::agents::planner::{PlanResult, PlannerAgent};
 use crate::agents::router::CapabilityRouter;
+use crate::artifacts::ArtifactStore;
 use crate::compactor::{should_compact_light_turn, ContextCompactor};
 use crate::config::{AppConfig, EffectiveLimits};
 use crate::context::ContextProfile;
@@ -11,12 +12,17 @@ use crate::memory::hook::get_memory_context;
 use crate::memory::indexer::harvest_session_memory;
 use crate::memory::store::MemoryStore;
 use crate::providers::{build_provider, LlmProvider};
+use crate::scheduler::{NewScheduleRequest, ScheduleStore};
 use crate::scratchpad::ScratchpadManager;
 use crate::session::{SessionHistory, SessionRecord, SessionStore, SessionSummary};
 use crate::skills::{sanitize_skill_name, seed_builtin_skills, SkillRegistry};
-use crate::tools::documents::{clipboard_read, clipboard_write, download_file, read_document};
+use crate::tools::documents::{
+    clipboard_read, clipboard_write, download_file, is_document_extension, is_image_extension,
+    read_document_with_options,
+};
 use crate::tools::editing::{
-    edit_file, edit_file_lines, preview_edit_diff, preview_search_replace_diff,
+    edit_file, edit_file_batch, edit_file_lines, preview_batch_edit_diff, preview_edit_diff,
+    preview_search_replace_diff, BatchEdit,
 };
 use crate::tools::files::{
     copy_file, delete_file, find_similar_files, list_dir, list_tree, make_dir, move_file,
@@ -32,13 +38,13 @@ use crate::tools::skill_script::run_skill_script;
 use crate::tools::web::{fetch_url, web_search};
 use crate::tools::writer::{preview_write_diff, write_file};
 use crate::tools::{
-    arg_bool, arg_str, arg_usize, tools_schema_with_groups, ToolSubset, CRITIC_TOOL_NAMES,
-    PLANNER_SKILL_TOOL_NAMES, PLANNER_TOOL_NAMES, PLANNER_WEB_TOOL_NAMES,
+    arg_bool, arg_str, arg_usize, is_mutating_tool_call, tools_schema_with_groups, ToolSubset,
+    CRITIC_TOOL_NAMES, PLANNER_SKILL_TOOL_NAMES, PLANNER_TOOL_NAMES, PLANNER_WEB_TOOL_NAMES,
 };
 use crate::types::{
-    AgentEvent, AssistantMode, ChatMessage, ContextMode, DiffPreview, HitlResponse, ProviderKind,
-    RouteKind, RunningSessionInfo, SafetyMode, ScratchpadSnapshot, SessionOverrides, Subtask,
-    SubtaskStatus, ToolGroup,
+    AgentEvent, AssistantMode, AttachmentRef, ChatMessage, ContextMode, DiffPreview, HitlResponse,
+    ProviderKind, RouteKind, RunningSessionInfo, SafetyMode, ScheduleTriggerKind,
+    ScratchpadSnapshot, SessionOverrides, Subtask, SubtaskStatus, ToolGroup,
 };
 use crate::{DEFAULT_DEEP_SYSTEM_PROMPT, DEFAULT_LIGHT_SYSTEM_PROMPT};
 use chrono::Utc;
@@ -128,6 +134,8 @@ pub struct AgentEngine {
     provider_override: Arc<RwLock<Option<Arc<dyn LlmProvider>>>>,
     memory_store: Arc<MemoryStore>,
     session_store: Arc<SessionStore>,
+    artifact_store: Arc<ArtifactStore>,
+    schedule_store: Arc<ScheduleStore>,
     sessions: Arc<RwLock<HashMap<String, Arc<SessionRuntime>>>>,
     action_to_session: Arc<RwLock<HashMap<String, String>>>,
     active_session_id: Arc<Mutex<String>>,
@@ -167,6 +175,10 @@ impl AgentEngine {
 
         let session_store = SessionStore::open(&sess_path)
             .map_err(|e| format!("Failed to open session store: {e}"))?;
+        let artifact_store = ArtifactStore::open(&sess_path)
+            .map_err(|e| format!("Failed to open artifact store: {e}"))?;
+        let schedule_store = ScheduleStore::open(&sess_path)
+            .map_err(|e| format!("Failed to open schedule store: {e}"))?;
 
         let initial_session_id = format!("sess_{}", &Uuid::new_v4().simple().to_string()[..12]);
 
@@ -181,6 +193,8 @@ impl AgentEngine {
             provider_override: Arc::new(RwLock::new(None)),
             memory_store: Arc::new(memory_store),
             session_store: Arc::new(session_store),
+            artifact_store: Arc::new(artifact_store),
+            schedule_store: Arc::new(schedule_store),
             sessions: Arc::new(RwLock::new(HashMap::new())),
             action_to_session: Arc::new(RwLock::new(HashMap::new())),
             active_session_id: Arc::new(Mutex::new(initial_session_id.clone())),
@@ -201,6 +215,26 @@ impl AgentEngine {
 
     pub fn session_store(&self) -> Arc<SessionStore> {
         self.session_store.clone()
+    }
+
+    pub fn artifact_store(&self) -> Arc<ArtifactStore> {
+        self.artifact_store.clone()
+    }
+
+    pub fn schedule_store(&self) -> Arc<ScheduleStore> {
+        self.schedule_store.clone()
+    }
+
+    pub fn uploads_dir_for_session(&self, session_id: &str) -> PathBuf {
+        let safe_id: String = session_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .collect();
+        let folder = if safe_id.is_empty() { "default" } else { &safe_id };
+        self.config_snapshot()
+            .resolved_data_dir()
+            .join("uploads")
+            .join(folder)
     }
 
     pub fn config_snapshot(&self) -> AppConfig {
@@ -915,6 +949,11 @@ impl AgentEngine {
         if self.active_session_id() == session_id {
             self.reset_session();
         }
+        let _ = self.artifact_store.delete_for_session(session_id);
+        let uploads_dir = self.uploads_dir_for_session(session_id);
+        if uploads_dir.exists() {
+            let _ = std::fs::remove_dir_all(&uploads_dir);
+        }
         deleted
     }
 
@@ -1002,6 +1041,7 @@ impl AgentEngine {
         let profile = cfg.active_context_profile();
         let skills = self.discover_skills(Some(&sid));
         let obs_dir = cfg.resolved_observations_dir(&sid);
+        let uploads_dir = self.uploads_dir_for_session(&sid);
         dispatch_tool_impl(
             name,
             args,
@@ -1010,11 +1050,14 @@ impl AgentEngine {
             &rt.scratchpad,
             &rt.history,
             &self.session_store,
+            &self.artifact_store,
+            &self.schedule_store,
             &sid,
             &rt.processes,
             &self.memory_store,
             &skills,
             &obs_dir,
+            &uploads_dir,
             None,
             CancellationToken::new(),
         )
@@ -1043,6 +1086,25 @@ impl AgentEngine {
         &self,
         session_id: &str,
         user_prompt: String,
+        on_finish: Option<Box<dyn FnOnce() + Send>>,
+    ) -> (String, mpsc::UnboundedReceiver<AgentEvent>) {
+        self.start_run_for_session_with_options(
+            session_id,
+            user_prompt,
+            Vec::new(),
+            false,
+            on_finish,
+        )
+    }
+
+    /// Full v2.0 run starter supporting uploaded image/document attachments and unattended
+    /// read-only execution mode (for 24/7 Cron schedules).
+    pub fn start_run_for_session_with_options(
+        &self,
+        session_id: &str,
+        user_prompt: String,
+        attachments: Vec<AttachmentRef>,
+        readonly_unattended: bool,
         on_finish: Option<Box<dyn FnOnce() + Send>>,
     ) -> (String, mpsc::UnboundedReceiver<AgentEvent>) {
         let rt = self.ensure_session_runtime(session_id);
@@ -1133,6 +1195,7 @@ impl AgentEngine {
 
         let skills = self.discover_skills(Some(session_id));
         let obs_dir = cfg.resolved_observations_dir(session_id);
+        let uploads_dir = self.uploads_dir_for_session(session_id);
         let helper_provider = self.helper_provider_for(&cfg, &provider);
 
         let guard = ActiveRunGuard {
@@ -1159,15 +1222,20 @@ impl AgentEngine {
             run_id: run_id.clone(),
             session_id: session_id.to_string(),
             prompt: user_prompt,
+            attachments,
+            readonly_unattended,
             cfg,
             provider,
             helper_provider,
             memory_store: self.memory_store.clone(),
             session_store: self.session_store.clone(),
+            artifact_store: self.artifact_store.clone(),
+            schedule_store: self.schedule_store.clone(),
             runtime: rt.clone(),
             action_to_session: self.action_to_session.clone(),
             skills,
             obs_dir,
+            uploads_dir,
             light_system_prompt: self.light_system_prompt.clone(),
             deep_system_prompt: self.deep_system_prompt.clone(),
             base_timeline,
@@ -1208,15 +1276,20 @@ struct RunTaskContext {
     run_id: String,
     session_id: String,
     prompt: String,
+    attachments: Vec<AttachmentRef>,
+    readonly_unattended: bool,
     cfg: AppConfig,
     provider: Arc<dyn LlmProvider>,
     helper_provider: Arc<dyn LlmProvider>,
     memory_store: Arc<MemoryStore>,
     session_store: Arc<SessionStore>,
+    artifact_store: Arc<ArtifactStore>,
+    schedule_store: Arc<ScheduleStore>,
     runtime: Arc<SessionRuntime>,
     action_to_session: Arc<RwLock<HashMap<String, String>>>,
     skills: SkillRegistry,
     obs_dir: PathBuf,
+    uploads_dir: PathBuf,
     light_system_prompt: String,
     deep_system_prompt: String,
     base_timeline: Vec<Value>,
@@ -1659,8 +1732,23 @@ impl RunTaskContext {
             return res;
         }
 
+        // Unattended scheduled read-only guard: never stall on HITL when running background cron jobs
+        if self.readonly_unattended && (name == "ask_user" || is_mutating_tool_call(&name, &args)) {
+            let res = json!({
+                "ok": false,
+                "error": format!("Tool '{name}' is disabled in read-only unattended scheduled runs. Proceed using read-only tools and deliver your final report/artifact."),
+            });
+            self.emit(AgentEvent::ToolResult {
+                name,
+                ok: false,
+                result: res.clone(),
+            });
+            return res;
+        }
+
         let action_id = self.runtime.hitl.next_action_id(&name);
-        let needs_approval = HitlGate::tool_needs_approval(self.cfg.safety_mode, &name, false);
+        let needs_approval =
+            HitlGate::tool_needs_approval_with_args(self.cfg.safety_mode, &name, &args);
 
         if needs_approval {
             self.action_to_session
@@ -1755,11 +1843,14 @@ impl RunTaskContext {
             &self.runtime.scratchpad,
             &self.runtime.history,
             &self.session_store,
+            &self.artifact_store,
+            &self.schedule_store,
             &self.session_id,
             &self.runtime.processes,
             &self.memory_store,
             &self.skills,
             &self.obs_dir,
+            &self.uploads_dir,
             Some(&self.event_tx),
             self.cancel.clone(),
         )
@@ -1916,7 +2007,24 @@ impl RunTaskContext {
             timestamp: Utc::now().to_rfc3339(),
         });
 
-        let (effective_prompt, manual_skill_block) = self.extract_manual_skill_prefix(&self.prompt);
+        let (mut effective_prompt, manual_skill_block) = self.extract_manual_skill_prefix(&self.prompt);
+        if !self.attachments.is_empty() {
+            let mut lines = vec!["<attached_files>".to_string()];
+            for att in &self.attachments {
+                let kind_lbl = match att.kind {
+                    crate::types::AttachmentKind::Image => "image (also attached visually)",
+                    crate::types::AttachmentKind::Document => "document (use read_file on path)",
+                    crate::types::AttachmentKind::Text => "text/code (use read_file on path)",
+                    crate::types::AttachmentKind::Binary => "binary file",
+                };
+                lines.push(format!(
+                    "- `{}` [{} · {} bytes] -> path: `{}`",
+                    att.filename, kind_lbl, att.size_bytes, att.path
+                ));
+            }
+            lines.push("</attached_files>".to_string());
+            effective_prompt = format!("{}\n\n{}", lines.join("\n"), effective_prompt);
+        }
         {
             self.runtime
                 .scratchpad
@@ -2080,6 +2188,7 @@ impl RunTaskContext {
                 offload_dir: Some(self.obs_dir.clone()),
                 observation_offload_bytes: self.cfg.agents.observation_offload_bytes,
                 redirect_queue: Some(self.runtime.redirect_queue.clone()),
+                user_attachments: self.attachments.clone(),
             };
 
             let report = executor
@@ -2385,6 +2494,11 @@ impl RunTaskContext {
             let ev = AgentEvent::AskUser {
                 action_id: action_id.clone(),
                 question,
+                options: vec![
+                    "Approve and continue".to_string(),
+                    "Replan with changes".to_string(),
+                ],
+                multi_select: false,
             };
             let resp = self
                 .runtime
@@ -2987,6 +3101,7 @@ impl RunTaskContext {
                     offload_dir: Some(self.obs_dir.clone()),
                     observation_offload_bytes: self.cfg.agents.observation_offload_bytes,
                     redirect_queue: Some(self.runtime.redirect_queue.clone()),
+                    user_attachments: self.attachments.clone(),
                 };
 
                 let report = executor
@@ -3362,12 +3477,23 @@ fn compute_diff_preview(name: &str, args: &Value, cfg: &AppConfig) -> Option<Dif
         }
         "edit_file" => {
             let path = arg_str(args, &["path"]);
-            let target = arg_str(args, &["target"]);
-            let replacement = arg_str(args, &["replacement"]);
-            let replace_all = arg_bool(args, "replace_all", false);
-            preview_search_replace_diff(&path, &target, &replacement, replace_all, &roots)
-                .ok()
-                .flatten()
+            if let Some(batch) = parse_batch_edits_arg(args) {
+                preview_batch_edit_diff(&path, &batch, &roots).ok().flatten()
+            } else if args.get("start_line").is_some() && arg_str(args, &["target"]).is_empty() {
+                let start = arg_usize(args, "start_line", 1);
+                let end = arg_usize(args, "end_line", start);
+                let new_text = arg_str(args, &["new_text", "replacement"]);
+                preview_edit_diff(&path, start, end, &new_text, &roots)
+                    .ok()
+                    .flatten()
+            } else {
+                let target = arg_str(args, &["target"]);
+                let replacement = arg_str(args, &["replacement"]);
+                let replace_all = arg_bool(args, "replace_all", false);
+                preview_search_replace_diff(&path, &target, &replacement, replace_all, &roots)
+                    .ok()
+                    .flatten()
+            }
         }
         "edit_file_lines" => {
             let path = arg_str(args, &["path"]);
@@ -3382,6 +3508,25 @@ fn compute_diff_preview(name: &str, args: &Value, cfg: &AppConfig) -> Option<Dif
     }
 }
 
+fn parse_batch_edits_arg(args: &Value) -> Option<Vec<BatchEdit>> {
+    let arr = args.get("edits").and_then(Value::as_array)?;
+    if arr.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let target = arg_str(item, &["target", "old_text", "search"]);
+        let replacement = arg_str(item, &["replacement", "new_text", "replace"]);
+        let replace_all = arg_bool(item, "replace_all", false);
+        out.push(BatchEdit {
+            target,
+            replacement,
+            replace_all,
+        });
+    }
+    Some(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_tool_impl(
     name: &str,
@@ -3391,11 +3536,14 @@ async fn dispatch_tool_impl(
     scratchpad: &Mutex<ScratchpadManager>,
     session_history: &Mutex<SessionHistory>,
     session_store: &SessionStore,
+    artifact_store: &ArtifactStore,
+    schedule_store: &ScheduleStore,
     session_id: &str,
     processes: &ProcessRegistry,
     memory_store: &MemoryStore,
     skills: &SkillRegistry,
     obs_dir: &Path,
+    uploads_dir: &Path,
     event_tx: Option<&mpsc::UnboundedSender<AgentEvent>>,
     cancel: CancellationToken,
 ) -> Value {
@@ -3407,9 +3555,10 @@ async fn dispatch_tool_impl(
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| ".".to_string());
 
-    // Extra read-only roots for masked session observations & ALL installed skill `references/` / `scripts/`
+    // Extra read-only roots for masked session observations, per-session uploads, & ALL installed skill dirs
     let mut read_roots = roots.clone();
     read_roots.push(obs_dir.to_path_buf());
+    read_roots.push(uploads_dir.to_path_buf());
     read_roots.extend(skills.all_skill_dirs());
 
     let map_guard = |res: Result<Value, GuardError>| -> Value {
@@ -3474,13 +3623,67 @@ async fn dispatch_tool_impl(
         }
         "read_file" => {
             let path = arg_str(args, &["path"]);
-            let include_ln = arg_bool(args, "include_line_numbers", true);
-            map_guard(read_file_with_options(
-                &path,
-                &read_roots,
-                limits.max_file_bytes,
-                include_ln,
-            ))
+            let ext = Path::new(&path)
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if is_image_extension(&ext) {
+                match guard_path(&path, &read_roots) {
+                    Ok(p) if p.is_file() => {
+                        let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                        let mime = crate::vision::mime_from_extension(&p);
+                        let (w, h) = image::image_dimensions(&p).unwrap_or((0, 0));
+                        json!({
+                            "ok": true,
+                            "format": "image",
+                            "path": p.to_string_lossy(),
+                            "mime_type": mime,
+                            "size_bytes": size,
+                            "width": w,
+                            "height": h,
+                            "vision_image_path": p.to_string_lossy(),
+                            "note": "Image attached visually to the next turn for Vision-capable models.",
+                        })
+                    }
+                    Ok(_) => json!({"ok": false, "error": format!("Image file does not exist: {path}")}),
+                    Err(err) => map_guard(Err(err)),
+                }
+            } else if is_document_extension(&ext) {
+                let max_chars = arg_usize(args, "max_chars", 12_000);
+                let start_char = arg_usize(args, "start_char", 0);
+                let page_start = args.get("page_start").map(|_| arg_usize(args, "page_start", 1));
+                let page_end = args.get("page_end").map(|_| arg_usize(args, "page_end", 1));
+                map_guard(read_document_with_options(
+                    &path,
+                    &read_roots,
+                    max_chars,
+                    start_char,
+                    page_start,
+                    page_end,
+                ))
+            } else if args.get("start_line").is_some() || args.get("end_line").is_some() {
+                let start = arg_usize(args, "start_line", 1);
+                let end = arg_usize(args, "end_line", start.saturating_add(199));
+                let include_ln = arg_bool(args, "include_line_numbers", true);
+                map_guard(read_file_lines_with_options(
+                    &path,
+                    &read_roots,
+                    start,
+                    end,
+                    limits.max_read_lines,
+                    limits.max_file_bytes,
+                    include_ln,
+                ))
+            } else {
+                let include_ln = arg_bool(args, "include_line_numbers", true);
+                map_guard(read_file_with_options(
+                    &path,
+                    &read_roots,
+                    limits.max_file_bytes,
+                    include_ln,
+                ))
+            }
         }
         "read_file_lines" => {
             let path = arg_str(args, &["path"]);
@@ -3518,10 +3721,26 @@ async fn dispatch_tool_impl(
         }
         "edit_file" => {
             let path = arg_str(args, &["path"]);
-            let target = arg_str(args, &["target"]);
-            let replacement = arg_str(args, &["replacement"]);
-            let replace_all = arg_bool(args, "replace_all", false);
-            let val = map_guard(edit_file(&path, &target, &replacement, replace_all, &roots));
+            let val = if let Some(batch) = parse_batch_edits_arg(args) {
+                map_guard(edit_file_batch(&path, &batch, &roots))
+            } else if args.get("start_line").is_some() && arg_str(args, &["target"]).is_empty() {
+                let start = arg_usize(args, "start_line", 1);
+                let end = arg_usize(args, "end_line", start);
+                let new_text = arg_str(args, &["new_text", "replacement"]);
+                map_guard(edit_file_lines(
+                    &path,
+                    start,
+                    end,
+                    &new_text,
+                    &roots,
+                    cfg.agents.create_edit_backups,
+                ))
+            } else {
+                let target = arg_str(args, &["target"]);
+                let replacement = arg_str(args, &["replacement"]);
+                let replace_all = arg_bool(args, "replace_all", false);
+                map_guard(edit_file(&path, &target, &replacement, replace_all, &roots))
+            };
             if val.get("ok").and_then(Value::as_bool).unwrap_or(false)
                 && let Some(edited) = val.get("path").and_then(Value::as_str)
             {
@@ -3554,6 +3773,31 @@ async fn dispatch_tool_impl(
                     .add_file(Path::new(edited));
             }
             val
+        }
+        "manage_files" => {
+            let action = arg_str(args, &["action"]).to_ascii_lowercase();
+            match action.as_str() {
+                "move" | "rename" => {
+                    let from = arg_str(args, &["from", "src", "path"]);
+                    let to = arg_str(args, &["to", "dst"]);
+                    map_guard(move_file(&from, &to, &roots))
+                }
+                "copy" => {
+                    let from = arg_str(args, &["from", "src", "path"]);
+                    let to = arg_str(args, &["to", "dst"]);
+                    map_guard(copy_file(&from, &to, &roots))
+                }
+                "delete" | "remove" | "rm" => {
+                    let path = arg_str(args, &["path", "from"]);
+                    let recursive = arg_bool(args, "recursive", false);
+                    map_guard(delete_file(&path, recursive, &roots))
+                }
+                "mkdir" | "make_dir" | "create_dir" => {
+                    let path = arg_str(args, &["path", "to"]);
+                    map_guard(make_dir(&path, &roots))
+                }
+                other => json!({"ok": false, "error": format!("Unknown manage_files action '{other}'. Use move, copy, delete, or mkdir.")}),
+            }
         }
         "move_file" => {
             let from = arg_str(args, &["from", "src"]);
@@ -3648,6 +3892,55 @@ async fn dispatch_tool_impl(
             )
             .await
         }
+        "manage_process" => {
+            let action = arg_str(args, &["action"]).to_ascii_lowercase();
+            match action.as_str() {
+                "start" | "run" => {
+                    let cmd = arg_str(args, &["cmd", "command"]);
+                    let cwd_arg = arg_str(args, &["cwd"]);
+                    let shell_arg = arg_str(args, &["shell"]);
+                    let default_cwd = roots
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+                    processes
+                        .start_process(
+                            &cmd,
+                            if cwd_arg.trim().is_empty() { None } else { Some(cwd_arg.as_str()) },
+                            if shell_arg.trim().is_empty() { None } else { Some(shell_arg.as_str()) },
+                            &default_cwd,
+                            &roots,
+                            &cfg.workspace.blocked_commands,
+                        )
+                        .await
+                }
+                "read" | "output" | "status" => {
+                    let pid = arg_str(args, &["process_id", "id"]);
+                    let max_chars = arg_usize(args, "max_chars", 4_000);
+                    processes.read_process_output(&pid, max_chars)
+                }
+                "send_input" | "stdin" | "input" | "write" => {
+                    let pid = arg_str(args, &["process_id", "id"]);
+                    let input = arg_str(args, &["input", "text"]);
+                    let append_newline = arg_bool(args, "append_newline", true);
+                    let close_stdin = arg_bool(args, "close_stdin", false);
+                    processes.send_input(&pid, &input, append_newline, close_stdin).await
+                }
+                "stop" | "kill" => {
+                    let pid = arg_str(args, &["process_id", "id"]);
+                    processes.stop_process(&pid)
+                }
+                "list" => processes.list_processes(),
+                other => json!({"ok": false, "error": format!("Unknown manage_process action '{other}'. Use start, read, send_input, stop, or list.")}),
+            }
+        }
+        "send_process_input" => {
+            let pid = arg_str(args, &["process_id", "id"]);
+            let input = arg_str(args, &["input", "text"]);
+            let append_newline = arg_bool(args, "append_newline", true);
+            let close_stdin = arg_bool(args, "close_stdin", false);
+            processes.send_input(&pid, &input, append_newline, close_stdin).await
+        }
         "start_process" => {
             let cmd = arg_str(args, &["cmd"]);
             let cwd_arg = arg_str(args, &["cwd"]);
@@ -3708,17 +4001,174 @@ async fn dispatch_tool_impl(
         "read_document" => {
             let path = arg_str(args, &["path"]);
             let max_chars = arg_usize(args, "max_chars", 12_000);
-            map_guard(read_document(&path, &read_roots, max_chars))
+            let start_char = arg_usize(args, "start_char", 0);
+            let page_start = args.get("page_start").map(|_| arg_usize(args, "page_start", 1));
+            let page_end = args.get("page_end").map(|_| arg_usize(args, "page_end", 1));
+            map_guard(read_document_with_options(
+                &path,
+                &read_roots,
+                max_chars,
+                start_char,
+                page_start,
+                page_end,
+            ))
         }
         "download_file" => {
             let url = arg_str(args, &["url"]);
             let path = arg_str(args, &["path"]);
             map_guard(download_file(&url, &path, &roots, cancel).await)
         }
+        "clipboard" => {
+            let action = arg_str(args, &["action"]).to_ascii_lowercase();
+            if action == "write" || action == "set" || action == "copy" {
+                let text = arg_str(args, &["text", "content"]);
+                clipboard_write(&text).await
+            } else {
+                clipboard_read().await
+            }
+        }
         "clipboard_read" => clipboard_read().await,
         "clipboard_write" => {
             let text = arg_str(args, &["text"]);
             clipboard_write(&text).await
+        }
+        "manage_artifact" => {
+            let action = arg_str(args, &["action"]).to_ascii_lowercase();
+            match action.as_str() {
+                "create" => {
+                    let title = arg_str(args, &["title"]);
+                    let kind = arg_str(args, &["kind"]);
+                    let content = arg_str(args, &["content"]);
+                    match artifact_store.create(session_id, &title, &kind, &content) {
+                        Ok(art) => {
+                            if let Some(tx) = event_tx {
+                                let _ = tx.send(AgentEvent::ArtifactUpdated {
+                                    artifact: art.clone(),
+                                });
+                            }
+                            json!({"ok": true, "artifact": art})
+                        }
+                        Err(err) => json!({"ok": false, "error": err.to_string()}),
+                    }
+                }
+                "update" => {
+                    let aid = arg_str(args, &["artifact_id", "id"]);
+                    let title = arg_str(args, &["title"]);
+                    let content = args.get("content").and_then(Value::as_str);
+                    let status = args.get("status").and_then(Value::as_str);
+                    match artifact_store.update(
+                        &aid,
+                        if title.trim().is_empty() { None } else { Some(title.as_str()) },
+                        content,
+                        status,
+                    ) {
+                        Ok(Some(art)) => {
+                            if let Some(tx) = event_tx {
+                                let _ = tx.send(AgentEvent::ArtifactUpdated {
+                                    artifact: art.clone(),
+                                });
+                            }
+                            json!({"ok": true, "artifact": art})
+                        }
+                        Ok(None) => json!({"ok": false, "error": format!("Artifact '{aid}' not found")}),
+                        Err(err) => json!({"ok": false, "error": err.to_string()}),
+                    }
+                }
+                "read" | "get" => {
+                    let aid = arg_str(args, &["artifact_id", "id"]);
+                    match artifact_store.get(&aid) {
+                        Ok(Some(art)) => json!({"ok": true, "artifact": art}),
+                        Ok(None) => json!({"ok": false, "error": format!("Artifact '{aid}' not found")}),
+                        Err(err) => json!({"ok": false, "error": err.to_string()}),
+                    }
+                }
+                "list" => match artifact_store.list_for_session(session_id) {
+                    Ok(items) => json!({
+                        "ok": true,
+                        "count": items.len(),
+                        "artifacts": items.iter().map(|a| json!({
+                            "id": a.id,
+                            "title": a.title,
+                            "kind": a.kind,
+                            "version": a.version,
+                            "status": a.status,
+                            "comments": a.comments.len(),
+                            "updated_at": a.updated_at,
+                        })).collect::<Vec<_>>(),
+                    }),
+                    Err(err) => json!({"ok": false, "error": err.to_string()}),
+                },
+                other => json!({"ok": false, "error": format!("Unknown manage_artifact action '{other}'. Use create, update, read, or list.")}),
+            }
+        }
+        "manage_schedule" => {
+            let action = arg_str(args, &["action"]).to_ascii_lowercase();
+            match action.as_str() {
+                "list" | "" => match schedule_store.list() {
+                    Ok(items) => json!({"ok": true, "count": items.len(), "schedules": items}),
+                    Err(err) => json!({"ok": false, "error": err.to_string()}),
+                },
+                "create" => {
+                    let name = arg_str(args, &["name"]);
+                    let prompt = arg_str(args, &["prompt"]);
+                    let kind = match arg_str(args, &["trigger_kind"]).to_ascii_lowercase().as_str() {
+                        "once" | "timer" | "one_shot" => ScheduleTriggerKind::Once,
+                        _ => ScheduleTriggerKind::Cron,
+                    };
+                    let cron_expr = arg_str(args, &["cron_expr", "cron"]);
+                    let run_at = {
+                        let s = arg_str(args, &["run_at", "run_at_utc"]);
+                        if s.trim().is_empty() { None } else { Some(s) }
+                    };
+                    let web_enabled = arg_bool(args, "web_enabled", true);
+                    let allow_writes = arg_bool(args, "allow_writes", false);
+                    let reuse_session = arg_bool(args, "reuse_session", false);
+                    let req = NewScheduleRequest {
+                        name,
+                        prompt,
+                        trigger_kind: kind,
+                        cron_expr,
+                        run_at_utc: run_at,
+                        enabled: true,
+                        workspace_root: default_root_str.clone(),
+                        provider: Some(cfg.active_provider),
+                        model: Some(cfg.provider_settings(cfg.active_provider).model.clone()),
+                        assistant_mode: cfg.assistant_mode,
+                        web_enabled,
+                        allow_writes,
+                        reuse_session,
+                    };
+                    match schedule_store.create(req) {
+                        Ok(s) => json!({"ok": true, "schedule": s}),
+                        Err(err) => json!({"ok": false, "error": err}),
+                    }
+                }
+                "pause" | "disable" => {
+                    let id = arg_str(args, &["schedule_id", "id"]);
+                    match schedule_store.set_enabled(&id, false) {
+                        Ok(Some(s)) => json!({"ok": true, "schedule": s}),
+                        Ok(None) => json!({"ok": false, "error": format!("Schedule '{id}' not found")}),
+                        Err(err) => json!({"ok": false, "error": err}),
+                    }
+                }
+                "resume" | "enable" => {
+                    let id = arg_str(args, &["schedule_id", "id"]);
+                    match schedule_store.set_enabled(&id, true) {
+                        Ok(Some(s)) => json!({"ok": true, "schedule": s}),
+                        Ok(None) => json!({"ok": false, "error": format!("Schedule '{id}' not found")}),
+                        Err(err) => json!({"ok": false, "error": err}),
+                    }
+                }
+                "delete" | "remove" => {
+                    let id = arg_str(args, &["schedule_id", "id"]);
+                    match schedule_store.delete(&id) {
+                        Ok(true) => json!({"ok": true, "deleted": id}),
+                        Ok(false) => json!({"ok": false, "error": format!("Schedule '{id}' not found")}),
+                        Err(err) => json!({"ok": false, "error": err.to_string()}),
+                    }
+                }
+                other => json!({"ok": false, "error": format!("Unknown manage_schedule action '{other}'. Use list, create, pause, resume, or delete.")}),
+            }
         }
         "alert_user" => {
             let raw_title = arg_str(args, &["title"]);

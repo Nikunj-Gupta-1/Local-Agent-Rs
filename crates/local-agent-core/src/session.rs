@@ -106,6 +106,7 @@ impl SessionHistory {
                     tool_calls: Vec::new(),
                     tool_call_id: None,
                     name: None,
+                    attachments: m.attachments.clone(),
                 });
             }
             selected_turns.push(turn_msgs);

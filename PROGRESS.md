@@ -80,4 +80,28 @@
     - 32-scenario live interactive audit (`LFM3-1.7B` S1–S6 & `Gemma4-E4B` S7–S32) fixing Deep subtask-scoping in Critic, compact `OutsideRoots` error summaries, exact Windows clipboard UTF-8 without trailing `\r\n`, `ask_user` answers in Critic overrides, and short-query math stopwords.
     - 2h 54m `Qwen4-35B-A3B` endurance audit (`Q1`–`Q5`, including 61.8m `Qwen4+LFM3` Python app build & 73.1m Pure `Qwen4` 2,439-word chapter soak test at `24.9 MB` peak RSS, `100%` Deep Critic Attempt #1 pass) + `write_file(append=true)` automatic newline-boundary fix (`tools/writer.rs`) and macOS `unused_imports` guard (`tools/skill_script.rs`).
   - **Verified:** `cargo clippy --workspace --all-targets -- -D warnings` (`0` warnings), `cargo test --workspace` (**64/64 passed**: 51 unit + 8 engine + 5 daemon), `npm run build` (`0` TS errors), and `cargo build --release --workspace` (`0` warnings).
+- [x] **v2.0.0: Consolidated 28-Tool Engine, Universal Pure-Rust Document Reader, Unlimited Streaming Uploads + Multimodal Vision, Commentable Artifacts & Interactive Visuals, 24/7 GPU-Polite Scheduler, and Native CPU Local Neural Voice** — COMPLETE
+  - **Consolidated Multi-Mode Toolbelt (35 → 28 Tools + Silent Legacy Aliases):**
+    - Unified `read_file` (`tools/documents.rs`, `tools/mod.rs`) handling text/code (line numbers + ranges), `.pdf` (page-range pagination & scanned-PDF hints), `.pptx` (slides + speaker notes), `.docx`, `.xlsx`, `.csv`/`.tsv`, `.odt`/`.ods`/`.odp`, `.epub`, `.rtf`, and images (for Vision) — 100% pure Rust with zero Python/LibreOffice dependencies.
+    - Unified `edit_file` (`tools/editing.rs`: single target/replacement, atomic batch `edits: [...]` with 1 combined HITL diff card, and line-range edits), `manage_process` (`tools/process.rs`: `start | read | send_input | stop | list`), `manage_files` (`move | copy | delete | mkdir`), `clipboard` (`read | write`), `manage_artifact`, and `manage_schedule`.
+  - **Streaming Unlimited-Size Uploads & Multimodal Vision (`vision.rs`, `v2_routes.rs`, `providers/{openai_compat,ollama,gemini}.rs`):**
+    - Added `axum` `"multipart"` streaming upload/serve/copy-to-workspace/delete endpoints (`POST/GET/DELETE /v1/sessions/{id}/uploads`, ~64 KB RAM regardless of file size, auto-cleaned on session delete) with drag-and-drop, paperclip picker, and clipboard paste in `web/src/App.tsx`.
+    - Added multimodal image attachment support across all 5 providers with auto-downscaling (`<= 1600px` copy for API payloads) and automatic text-only retry fallback on HTTP 400 when a local model lacks a Vision projector.
+  - **Interactive Artifacts, Multi-Choice `ask_user`, Mermaid Diagrams & Sandboxed HTML Widgets (`artifacts.rs`, `ArtifactDrawer.tsx`, `WidgetFrame.tsx`, `MarkdownView.tsx`, `TimelineCards.tsx`):**
+    - Added session-scoped commentable Markdown Artifacts (`manage_artifact` + inline card + on-demand header toggle, never forced auto-open) with desktop highlight & mobile Tap-to-Comment inline review + **Submit Review** / **Approve**.
+    - Upgraded `ask_user` with optional multi-choice clickable option buttons (`is_multi_select`) + custom reply.
+    - Added native Mermaid diagram rendering (`mermaid`) and strictly sandboxed interactive HTML/SVG/Chart widgets (`<iframe sandbox="allow-scripts">`, opaque origin).
+  - **24/7 GPU-Polite Scheduled Automations (`scheduler.rs`, `v2_routes.rs`, `SchedulesModal.tsx`):**
+    - SQLite-backed `schedules` & `schedule_runs` tables with 15s background tick loop supporting 5-field & 6-field cron expressions and one-shot ISO-8601 timers.
+    - Read-only tools auto-allowed unattended by default with opt-in `allow_writes` per schedule; local-model scheduled runs politely defer while `LocalGpuLock` is active.
+  - **Native CPU-Only Local Neural Voice (`voice.rs`, `scripts/voice-server/{server.py,setup-voice.ps1}`, `runner.rs`, `VoiceBar.tsx`, `VOICE_SETUP.md`):**
+    - Native Windows 11 & macOS CPU-only worker (`faster-whisper` `base` int8 with PyAV decoding + `Kokoro-82M` ONNX 24 kHz WAV, **0 MB GPU VRAM**), automatically supervised windowlessly by `local-agent-service.exe` (`CREATE_NO_WINDOW`, `kill_on_drop(true)`).
+    - Tailscale Serve HTTPS (`tailscale serve --bg 7860`) verified end-to-end for remote phone microphone access + CSRF/Secure-cookie compatibility.
+    - Post-launch Live Voice hardening: fixed pre-unlocked Web Audio `AudioContext` playback for iOS/mobile autoplay compliance, immediate Hands-Free listening + auto-resume loop, live mic level & `VoiceStatusBanner` with clickable HTTPS link, serialized `_kokoro_infer_lock` & `_whisper_infer_lock` + 380-char Kokoro chunking (cutting worker burst RAM from `3.35 GB` → `547 MB`), and 1-ahead frontend TTS prefetch with retry & consistent-voice guarantee (eliminating mid-reply browser voice fallback).
+  - **Verified:**
+    - `cargo clippy --workspace --all-targets -- -D warnings`: **0 warnings**
+    - `cargo test --workspace`: **68/68 passed** (`55` core unit + `8` engine + `5` daemon)
+    - Frontend build (`cd web; npm.cmd run build`): `tsc --noEmit && vite build` passed (`0` TS errors, `978ms`)
+    - Release build (`cargo build --release --workspace`): passed cleanly (`0` warnings)
+    - Live CPU Voice verification: Kokoro-82M → faster-whisper round-trip passed, 10-way concurrent Kokoro stress test passed **10/10** at `547 MB` RAM (`0 MB` GPU VRAM), and live Tailscale HTTPS POST verified (`200 OK`).
 - [ ] **Optional Future (Native SwiftUI):** Skip for now (Option 2A Web/PWA chosen); optional SwiftUI client plan preserved in `docs/IMPLEMENTATION_PLAN.md` Appendix

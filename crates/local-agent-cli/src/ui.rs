@@ -452,6 +452,16 @@ impl StreamRenderer {
             | AgentEvent::AskUser { .. } => {
                 self.close_open_streams();
             }
+            AgentEvent::ArtifactUpdated { artifact } => {
+                self.close_open_streams();
+                println!(
+                    "  {} {} (v{}, id={})",
+                    pal.cyan("[artifact]"),
+                    artifact.title,
+                    artifact.version,
+                    artifact.id
+                );
+            }
             AgentEvent::UserSteered { message, .. } => {
                 self.close_open_streams();
                 println!("  {} {message}", pal.cyan("[steer]"));

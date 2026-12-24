@@ -1,7 +1,10 @@
 use crate::context::{compute_safe_max_tokens, fit_messages_to_budget_with_offload};
 use crate::providers::{ChatRequest, LlmProvider};
 use crate::tools::{parse_tool_call_args, summarize_tool_result};
-use crate::types::{AgentEvent, ChatMessage, ProviderChunk, Subtask, ToolCall, UsageMetrics};
+use crate::types::{
+    AgentEvent, AttachmentKind, AttachmentRef, ChatMessage, ProviderChunk, Subtask, ToolCall,
+    UsageMetrics,
+};
 use chrono::Utc;
 use futures_util::StreamExt;
 use serde_json::Value;
@@ -97,6 +100,8 @@ pub struct LoopOptions {
     pub observation_offload_bytes: usize,
     /// Live per-session steering queue drained between every tool turn (Light + Deep Mode).
     pub redirect_queue: Option<Arc<Mutex<Vec<String>>>>,
+    /// Optional uploaded image/doc attachments belonging to the active user turn.
+    pub user_attachments: Vec<AttachmentRef>,
 }
 
 /// Unified execution specialist powering both Light Assistant turns and Deep Mode subtasks.
@@ -165,7 +170,15 @@ impl ExecutorAgent {
                 guidance.trim()
             ));
         }
-        history.push(ChatMessage::user(active_parts.join("\n\n")));
+        let user_msg = if opts.user_attachments.is_empty() {
+            ChatMessage::user(active_parts.join("\n\n"))
+        } else {
+            ChatMessage::user_with_attachments(
+                active_parts.join("\n\n"),
+                opts.user_attachments.clone(),
+            )
+        };
+        history.push(user_msg);
 
         self.run_tool_loop(provider, history, opts, event_tx, cancel, run_tool, on_evidence)
             .await
@@ -244,7 +257,15 @@ impl ExecutorAgent {
         let mut history = Vec::with_capacity(prior_conversation.len() + 2);
         history.push(ChatMessage::system(static_system_prompt));
         history.extend_from_slice(prior_conversation);
-        history.push(ChatMessage::user(task_lines.join("\n")));
+        let task_msg = if opts.user_attachments.is_empty() {
+            ChatMessage::user(task_lines.join("\n"))
+        } else {
+            ChatMessage::user_with_attachments(
+                task_lines.join("\n"),
+                opts.user_attachments.clone(),
+            )
+        };
+        history.push(task_msg);
 
         self.run_tool_loop(provider, history, opts, event_tx, cancel, run_tool, on_evidence)
             .await
@@ -512,7 +533,36 @@ impl ExecutorAgent {
                     evidence_snippets.push(summary_line.clone());
                     on_evidence(summary_line);
 
+                    let vision_img_att = result
+                        .get("vision_image_path")
+                        .and_then(Value::as_str)
+                        .map(|p| AttachmentRef {
+                            id: format!("img_{}", tc.id),
+                            filename: std::path::Path::new(p)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("image")
+                                .to_string(),
+                            mime_type: result
+                                .get("mime_type")
+                                .and_then(Value::as_str)
+                                .unwrap_or("image/png")
+                                .to_string(),
+                            kind: AttachmentKind::Image,
+                            path: p.to_string(),
+                            size_bytes: result.get("size_bytes").and_then(Value::as_u64).unwrap_or(0),
+                        });
+
                     history.push(ChatMessage::tool(tc.id, name, result.to_string()));
+                    if let Some(att) = vision_img_att {
+                        history.push(ChatMessage::user_with_attachments(
+                            format!(
+                                "[Visual image loaded by read_file: `{}`. Inspect this image directly to answer the user.]",
+                                att.filename
+                            ),
+                            vec![att],
+                        ));
+                    }
                 }
             } else if finish_reason.as_deref() == Some("length") && length_continuations < 3 {
                 length_continuations += 1;

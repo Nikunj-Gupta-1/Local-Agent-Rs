@@ -317,6 +317,12 @@ pub async fn run_daemon(args: DaemonArgs, headless_service: bool) {
         });
     }
 
+    let _voice_guard = if serve_mode && engine.config_snapshot().voice.enabled {
+        spawn_local_voice_worker(&data_dir, shutdown.clone(), headless_service, log_file.clone())
+    } else {
+        None
+    };
+
     let serve_result = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -337,6 +343,75 @@ pub async fn run_daemon(args: DaemonArgs, headless_service: bool) {
         std::process::exit(4);
     }
     log_line(headless_service, log_file.as_deref(), "Daemon shut down cleanly.");
+}
+
+fn discover_voice_server_script() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("scripts").join("voice-server").join("server.py"));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for up in [
+            dir.to_path_buf(),
+            dir.join(".."),
+            dir.join("..").join(".."),
+        ] {
+            candidates.push(up.join("scripts").join("voice-server").join("server.py"));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn spawn_local_voice_worker(
+    data_dir: &std::path::Path,
+    shutdown: CancellationToken,
+    headless_service: bool,
+    log_file: Option<PathBuf>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    #[cfg(windows)]
+    let venv_py = data_dir.join("voice-venv").join("Scripts").join("python.exe");
+    #[cfg(not(windows))]
+    let venv_py = data_dir.join("voice-venv").join("bin").join("python");
+
+    if !venv_py.is_file() {
+        return None;
+    }
+    let script = discover_voice_server_script()?;
+    log_line(
+        headless_service,
+        log_file.as_deref(),
+        &format!(
+            "Starting local CPU Voice Worker ({} {})...",
+            venv_py.display(),
+            script.display()
+        ),
+    );
+
+    Some(tokio::spawn(async move {
+        let mut cmd = tokio::process::Command::new(&venv_py);
+        cmd.arg(&script)
+            .env("CUDA_VISIBLE_DEVICES", "")
+            .env("ORT_DISABLE_CUDA", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let Ok(mut child) = cmd.spawn() else {
+            return;
+        };
+        tokio::select! {
+            _ = shutdown.cancelled() => {
+                let _ = child.kill().await;
+            }
+            _ = child.wait() => {}
+        }
+    }))
 }
 
 fn log_line(headless_service: bool, log_file: Option<&std::path::Path>, msg: &str) {

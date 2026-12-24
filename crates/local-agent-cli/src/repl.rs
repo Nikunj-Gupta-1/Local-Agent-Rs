@@ -171,10 +171,19 @@ async fn handle_hitl_event(
         AgentEvent::AskUser {
             action_id,
             question,
+            options,
+            multi_select,
         } => {
             if !quiet_stdout {
                 println!();
                 println!("  {} {question}", pal.cyan("[question]"));
+                if !options.is_empty() {
+                    let hint = if *multi_select { " (pick one or more)" } else { "" };
+                    println!("  Options{hint}:");
+                    for (idx, opt) in options.iter().enumerate() {
+                        println!("    {}. {opt}", idx + 1);
+                    }
+                }
             }
             if !interactive {
                 engine.submit_hitl_response(
@@ -186,7 +195,19 @@ async fn handle_hitl_event(
             let reply = read_line_or_ctrl_c(stdin_rx, "  Your answer: ", engine).await;
             match reply {
                 Some(ans) => {
-                    engine.submit_hitl_response(action_id, HitlResponse::answer(ans));
+                    let resolved = if !options.is_empty() {
+                        if let Ok(n) = ans.trim().parse::<usize>()
+                            && n >= 1
+                            && n <= options.len()
+                        {
+                            options[n - 1].clone()
+                        } else {
+                            ans
+                        }
+                    } else {
+                        ans
+                    };
+                    engine.submit_hitl_response(action_id, HitlResponse::answer(resolved));
                 }
                 None => {
                     engine.submit_hitl_response(action_id, HitlResponse::cancelled());

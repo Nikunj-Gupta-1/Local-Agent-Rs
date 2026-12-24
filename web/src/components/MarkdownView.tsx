@@ -8,6 +8,7 @@ import powershell from 'highlight.js/lib/languages/powershell';
 hljs.registerLanguage('powershell', powershell);
 hljs.registerLanguage('ps1', powershell);
 import { Check, Copy } from 'lucide-react';
+import { HtmlWidgetBlock, MermaidBlock } from './WidgetFrame';
 
 interface CodeBlockProps {
   language: string;
@@ -108,7 +109,15 @@ export const MarkdownView = memo(function MarkdownView({ content }: MarkdownView
             const match = /language-([\w+-]+)/.exec(className || '');
             const isBlock = Boolean(match) || raw.includes('\n');
             if (isBlock) {
-              return <CodeBlock language={match?.[1] ?? ''} code={raw.replace(/\n$/, '')} />;
+              const lang = (match?.[1] ?? '').toLowerCase();
+              const cleanCode = raw.replace(/\n$/, '');
+              if (lang === 'mermaid') {
+                return <MermaidBlock code={cleanCode} />;
+              }
+              if (lang === 'html-widget' || lang === 'widget') {
+                return <HtmlWidgetBlock code={cleanCode} />;
+              }
+              return <CodeBlock language={lang} code={cleanCode} />;
             }
             return (
               <code

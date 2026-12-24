@@ -68,6 +68,7 @@ pub struct OpenAiCompatProvider {
     pub site_url: Option<String>,
     pub app_name: Option<String>,
     thinking_control_rejected: AtomicBool,
+    vision_rejected: AtomicBool,
     client: reqwest::Client,
 }
 
@@ -108,8 +109,79 @@ impl OpenAiCompatProvider {
             site_url: settings.site_url.clone(),
             app_name: settings.app_name.clone(),
             thinking_control_rejected: AtomicBool::new(false),
+            vision_rejected: AtomicBool::new(false),
             client,
         }
+    }
+
+    /// Serialize messages for OpenAI-compatible `/chat/completions`, emitting multimodal
+    /// `image_url` content parts for image attachments on recent user turns when `include_images` is true.
+    pub fn convert_messages(messages: &[ChatMessage], include_images: bool) -> (Vec<Value>, bool) {
+        let mut has_images = false;
+        // Only attach base64 image payloads on the latest 2 user messages that have images
+        let image_indices: Vec<usize> = messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                m.role == crate::types::Role::User
+                    && m.attachments
+                        .iter()
+                        .any(|a| a.kind == crate::types::AttachmentKind::Image)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let active_img_cutoff = image_indices
+            .len()
+            .saturating_sub(2);
+        let active_img_set: std::collections::HashSet<usize> = image_indices
+            .into_iter()
+            .skip(active_img_cutoff)
+            .collect();
+
+        let out = messages
+            .iter()
+            .enumerate()
+            .map(|(idx, msg)| {
+                let role = match msg.role {
+                    crate::types::Role::System => "system",
+                    crate::types::Role::User => "user",
+                    crate::types::Role::Assistant => "assistant",
+                    crate::types::Role::Tool => "tool",
+                };
+                let mut obj = json!({ "role": role });
+                if include_images && active_img_set.contains(&idx) {
+                    let encoded = crate::vision::encode_message_images(&msg.attachments);
+                    if !encoded.is_empty() {
+                        has_images = true;
+                        let mut parts = vec![json!({ "type": "text", "text": msg.content })];
+                        for img in encoded {
+                            parts.push(json!({
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": format!("data:{};base64,{}", img.mime_type, img.base64_data)
+                                }
+                            }));
+                        }
+                        obj["content"] = Value::Array(parts);
+                    } else {
+                        obj["content"] = json!(msg.content);
+                    }
+                } else {
+                    obj["content"] = json!(msg.content);
+                }
+                if !msg.tool_calls.is_empty() {
+                    obj["tool_calls"] = json!(msg.tool_calls);
+                }
+                if let Some(ref tc_id) = msg.tool_call_id {
+                    obj["tool_call_id"] = json!(tc_id);
+                }
+                if let Some(ref name) = msg.name {
+                    obj["name"] = json!(name);
+                }
+                obj
+            })
+            .collect();
+        (out, has_images)
     }
 
     fn build_headers(&self) -> HeaderMap {
@@ -386,6 +458,7 @@ impl LlmProvider for OpenAiCompatProvider {
             let mut use_thinking_kwargs = !req.enable_thinking
                 && self.send_thinking_control
                 && !self.thinking_control_rejected.load(Ordering::Relaxed);
+            let mut use_vision = !self.vision_rejected.load(Ordering::Relaxed);
 
             let max_attempts = 1 + self.overload_max_retries;
             let mut retry_delay = self.overload_retry_delay_secs.max(0.0);
@@ -402,9 +475,12 @@ impl LlmProvider for OpenAiCompatProvider {
                     };
                 }
 
+                let (serialized_messages, sent_images) =
+                    Self::convert_messages(&active_messages, use_vision);
+
                 let mut payload = json!({
                     "model": self.model,
-                    "messages": active_messages,
+                    "messages": serialized_messages,
                     "temperature": req.temperature,
                     "max_tokens": safe_max_tokens,
                     "stream": true,
@@ -475,6 +551,24 @@ impl LlmProvider for OpenAiCompatProvider {
                     if status.as_u16() == 400 && use_thinking_kwargs && (mentions_thinking || detail.is_empty()) {
                         use_thinking_kwargs = false;
                         self.thinking_control_rejected.store(true, Ordering::Relaxed);
+                        continue;
+                    }
+
+                    // Auto-fallback to text-only if active model rejects multimodal image parts
+                    if status.as_u16() == 400
+                        && sent_images
+                        && use_vision
+                        && (crate::vision::is_vision_unsupported_error(&detail) || detail.is_empty())
+                    {
+                        use_vision = false;
+                        self.vision_rejected.store(true, Ordering::Relaxed);
+                        yield ProviderChunk::Status {
+                            message: format!(
+                                "{} ({}) does not support Vision images — continuing text-only (switch to Gemma 4 or Gemini to inspect images).",
+                                self.label(),
+                                self.model
+                            ),
+                        };
                         continue;
                     }
 

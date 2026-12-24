@@ -170,6 +170,30 @@ Version 1.5 expands `Local-Agent-Rs` from a coding-centric single-user workspace
 
 ---
 
+## Version 1.6 & Version 2.0 Architecture & Design Rationale (Completed & Verified)
+
+### Version 1.6: Deep Mode Capability Router, Full Timeline Replay & Multi-Model Endurance Hardening
+- **Deep Mode Capability Router (`agents/router.rs`) + Helper Model:** Dynamically chooses which skills and optional tool groups (`documents`, `processes`, `api_and_diff`, `clipboard`, `web`) to activate before planning and after subtask compaction, respecting manual `Pinned ON` / `Pinned OFF` overrides and supporting a fast lightweight **Helper Model** for routing/compaction alongside large main models.
+- **Full Session Replay & Mid-Loop Steering:** Added SQLite `timeline_json` persistence so reloading or switching sessions replays every thinking trace, tool card, diff, Critic verdict, and answer; added live mid-loop steering injection into Executor & Critic and smart `"continue"` confirmation via `ask_user`.
+- **Multi-Model Audits:** Verified across 32 interactive scenarios (`LFM3-1.7B` + `Gemma4-E4B`) and a ~3-hour `Qwen4-35B-A3B` endurance audit (60–73 min continuous Deep Mode runs at ~25 MB daemon RSS).
+
+### Version 2.0: Tool Consolidation, Universal Uploads/Vision, Artifacts, 24/7 Scheduler & Native CPU Voice
+1. **Consolidated 28-Tool Engine (35 → 28 Tools + Silent Legacy Aliases):**
+   - Collapsed overlapping schemas into multi-mode tools (`read_file` for text/code/PDF/PPTX/DOCX/XLSX/CSV/ODT/ODS/ODP/EPUB/RTF/images; `edit_file` for single, atomic batch `edits: [...]`, and line-range edits; `manage_process` for `start|read|send_input|stop|list`; `manage_files` for `move|copy|delete|mkdir`; `clipboard` for `read|write`; plus `manage_artifact` and `manage_schedule`). Reduces prompt token overhead and prevents local model tool-selection confusion while keeping legacy tool names aliased silently in the dispatcher.
+2. **Unlimited Streaming Uploads & Multimodal Vision (`vision.rs`, `v2_routes.rs`):**
+   - `axum` `"multipart"` routes stream files directly to `<data_dir>/uploads/<session_id>/` (~64 KB RAM regardless of size, auto-cleaned on session delete, optional Copy to Workspace).
+   - Vision images are downscaled (`<= 1600px` API copy, original preserved) and formatted across all 5 providers (OpenAI-compat/Magnitude/OpenRouter `image_url`, Ollama `images`, Gemini `inlineData`) with automatic text-only retry on HTTP 400 if the active model has no Vision projector.
+3. **Interactive Artifacts, Multi-Choice `ask_user`, Mermaid & Sandboxed Widgets (`artifacts.rs`, `ArtifactDrawer.tsx`, `WidgetFrame.tsx`):**
+   - Commentable Markdown Artifacts open on demand via inline card or header button (never forced auto-open), supporting desktop text-highlight & mobile Tap-to-Comment reviews plus **Submit Review** / **Approve**.
+   - Native Mermaid diagrams (` ```mermaid `) and opaque-origin sandboxed interactive HTML widgets (`<iframe sandbox="allow-scripts">`, zero access to cookies/DOM/tokens).
+4. **24/7 GPU-Polite Scheduled Automations (`scheduler.rs`, `SchedulesModal.tsx`):**
+   - SQLite `schedules` + `schedule_runs` tables checked on a 15-second background loop supporting cron expressions and one-shot ISO-8601 timers. Read-only tools auto-allow unattended by default (`allow_writes` opt-in per schedule), and local-model schedules defer cleanly whenever `LocalGpuLock` is held by an interactive chat.
+5. **Native CPU-Only Local Neural Voice (`voice.rs`, `scripts/voice-server/server.py`, `runner.rs`, `VoiceBar.tsx`):**
+   - Native Windows/macOS Python worker running `faster-whisper` (`base` int8 + PyAV 16 kHz mono decode) and `Kokoro-82M` (`kokoro-onnx`, 24 kHz WAV) strictly on CPU (**0 MB GPU VRAM**), auto-supervised windowlessly by `local-agent-service.exe`.
+   - Serialized `_kokoro_infer_lock` / `_whisper_infer_lock` + 380-char Kokoro chunking paired with a 1-ahead frontend Web Audio `AudioContext` prefetch pipeline and Tailscale Serve HTTPS (`tailscale serve --bg 7860`) for low-RAM (~300–550 MB), consistent-voice, hands-free remote phone conversation.
+
+---
+
 ## Appendix: Preserved macOS SwiftUI Plan (For Future Return)
 
 Whenever this repository is pulled back onto macOS, the original native SwiftUI macOS implementation (`macos/`, Swift 6 / macOS 14+) can be built directly on top of the exact same `/v1/*` API and `--port 0` sidecar handshake exposed by `local-agent-daemon`:

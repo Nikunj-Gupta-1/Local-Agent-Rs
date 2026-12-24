@@ -384,6 +384,10 @@ export function SettingsModal({
         patch.web = webPatch;
       }
 
+      if (draft.voice) {
+        patch.voice = draft.voice;
+      }
+
       // Only send modified providers
       const provider_updates: Record<string, unknown> = {};
       for (const kind of ALL_PROVIDERS) {
@@ -1089,6 +1093,97 @@ export function SettingsModal({
                 />
               </div>
             </div>
+
+            {/* v2.0 Local Neural Voice (Whisper STT + Kokoro-82M TTS) */}
+            {draft.voice && (
+              <div className="sm:col-span-2 rounded-xl border border-indigo-500/25 bg-indigo-500/5 p-3.5 space-y-3">
+                <div className="font-semibold text-indigo-700 dark:text-indigo-300">
+                  Local Neural Voice (Native CPU Whisper + Kokoro-82M)
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] text-slate-500 mb-1">
+                      Local Voice Worker URL
+                    </label>
+                    <input
+                      value={draft.voice.worker_url}
+                      onChange={(e) =>
+                        setDraft((p) =>
+                          p.voice
+                            ? { ...p, voice: { ...p.voice, worker_url: e.target.value } }
+                            : p
+                        )
+                      }
+                      className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-500 mb-1">
+                      Speech-to-Text (STT) Backend
+                    </label>
+                    <select
+                      value={draft.voice.stt_backend}
+                      onChange={(e) =>
+                        setDraft((p) =>
+                          p.voice
+                            ? { ...p, voice: { ...p.voice, stt_backend: e.target.value } }
+                            : p
+                        )
+                      }
+                      className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700"
+                    >
+                      <option value="local_with_gemini_fallback">
+                        Local Whisper (Gemini Fallback)
+                      </option>
+                      <option value="local">Local Whisper Only (100% Offline)</option>
+                      <option value="gemini">Gemini Audio</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-500 mb-1">
+                      Kokoro Voice
+                    </label>
+                    <select
+                      value={draft.voice.tts_voice}
+                      onChange={(e) =>
+                        setDraft((p) =>
+                          p.voice ? { ...p, voice: { ...p.voice, tts_voice: e.target.value } } : p
+                        )
+                      }
+                      className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700"
+                    >
+                      <option value="af_heart">af_heart (Warm Female · Default)</option>
+                      <option value="af_bella">af_bella (Expressive Female)</option>
+                      <option value="af_nova">af_nova (Clear Female)</option>
+                      <option value="am_adam">am_adam (Natural Male)</option>
+                      <option value="am_michael">am_michael (Deep Male)</option>
+                      <option value="bf_emma">bf_emma (British Female)</option>
+                      <option value="bm_george">bm_george (British Male)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-500 mb-1">
+                      Speech Speed ({draft.voice.tts_speed.toFixed(2)}x)
+                    </label>
+                    <input
+                      type="range"
+                      min={0.7}
+                      max={1.5}
+                      step={0.05}
+                      value={draft.voice.tts_speed}
+                      onChange={(e) =>
+                        setDraft((p) =>
+                          p.voice
+                            ? { ...p, voice: { ...p.voice, tts_speed: Number(e.target.value) } }
+                            : p
+                        )
+                      }
+                      className="w-full mt-1.5"
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         )}
 

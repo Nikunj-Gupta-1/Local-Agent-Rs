@@ -328,6 +328,41 @@ impl Default for ServerConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
+pub struct VoiceConfig {
+    pub enabled: bool,
+    /// Native local Whisper + Kokoro-82M worker URL (default `http://127.0.0.1:8178`).
+    pub worker_url: String,
+    /// `"local"` (faster-whisper on host CPU), `"local_with_gemini_fallback"`, or `"gemini"`.
+    pub stt_backend: String,
+    /// `"local"` (Kokoro-82M neural TTS streamed to browser) or `"browser"`.
+    pub tts_backend: String,
+    /// Default Kokoro voice ID (e.g. `"af_heart"`, `"af_bella"`, `"am_adam"`).
+    pub tts_voice: String,
+    /// Speech rate multiplier (`0.6` - `1.8`, default `1.0`).
+    pub tts_speed: f32,
+    /// Silence duration (ms) before auto-sending in Hands-Free Voice Mode.
+    pub hands_free_silence_ms: u64,
+    /// Automatically speak assistant replies aloud when Voice Mode is active.
+    pub auto_speak: bool,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            worker_url: "http://127.0.0.1:8178".to_string(),
+            stt_backend: "local_with_gemini_fallback".to_string(),
+            tts_backend: "local".to_string(),
+            tts_voice: "af_heart".to_string(),
+            tts_speed: 1.0,
+            hands_free_silence_ms: 1500,
+            auto_speak: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct AppConfig {
     pub active_provider: ProviderKind,
     pub assistant_mode: AssistantMode,
@@ -338,6 +373,7 @@ pub struct AppConfig {
     pub agents: AgentLoopConfig,
     pub web: WebConfig,
     pub skills: SkillsConfig,
+    pub voice: VoiceConfig,
     pub providers: ProvidersConfig,
     pub server: ServerConfig,
 }
@@ -354,6 +390,7 @@ impl Default for AppConfig {
             agents: AgentLoopConfig::default(),
             web: WebConfig::default(),
             skills: SkillsConfig::default(),
+            voice: VoiceConfig::default(),
             providers: ProvidersConfig::default(),
             server: ServerConfig::default(),
         }

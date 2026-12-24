@@ -5,6 +5,223 @@ use chrono::Local;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
+/// One atomic replacement inside a batch `edit_file` call.
+#[derive(Debug, Clone)]
+pub struct BatchEdit {
+    pub target: String,
+    pub replacement: String,
+    pub replace_all: bool,
+}
+
+struct PlannedSpan {
+    start: usize,
+    end: usize,
+    replacement: String,
+    edit_index: usize,
+}
+
+fn plan_batch_edits(orig: &str, edits: &[BatchEdit]) -> Result<(Vec<PlannedSpan>, Vec<usize>), Vec<String>> {
+    let mut errors = Vec::new();
+    let mut spans: Vec<PlannedSpan> = Vec::new();
+
+    for (idx, edit) in edits.iter().enumerate() {
+        if edit.target.is_empty() {
+            errors.push(format!("edit[{idx}]: target cannot be empty"));
+            continue;
+        }
+        let norm_target = edit.target.replace("\r\n", "\n");
+        let norm_repl = edit.replacement.replace("\r\n", "\n");
+        let matches: Vec<usize> = orig.match_indices(&norm_target).map(|(o, _)| o).collect();
+        if matches.is_empty() {
+            errors.push(format!("edit[{idx}]: target text not found in file"));
+            continue;
+        }
+        if !edit.replace_all && matches.len() > 1 {
+            let lines: Vec<usize> = matches
+                .iter()
+                .map(|&off| orig[..off].bytes().filter(|&b| b == b'\n').count() + 1)
+                .collect();
+            errors.push(format!(
+                "edit[{idx}]: target matched {} times (at lines {:?}); add surrounding context or set replace_all=true",
+                matches.len(),
+                lines
+            ));
+            continue;
+        }
+        let target_len = norm_target.len();
+        for off in matches {
+            spans.push(PlannedSpan {
+                start: off,
+                end: off + target_len,
+                replacement: norm_repl.clone(),
+                edit_index: idx,
+            });
+            if !edit.replace_all {
+                break;
+            }
+        }
+    }
+
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
+    spans.sort_by_key(|s| (s.start, s.end));
+    for pair in spans.windows(2) {
+        if pair[0].end > pair[1].start {
+            errors.push(format!(
+                "edit[{}] and edit[{}] overlap in the file; combine neighboring edits into one edit",
+                pair[0].edit_index, pair[1].edit_index
+            ));
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
+    let match_lines: Vec<usize> = spans
+        .iter()
+        .map(|s| orig[..s.start].bytes().filter(|&b| b == b'\n').count() + 1)
+        .collect();
+    Ok((spans, match_lines))
+}
+
+/// Compute a single combined before/after `DiffPreview` for atomic multi-edit `edit_file`.
+pub fn preview_batch_edit_diff(
+    path: &str,
+    edits: &[BatchEdit],
+    roots: &[PathBuf],
+) -> Result<Option<DiffPreview>, GuardError> {
+    let p = guard_path(path, roots)?;
+    if !p.is_file() || edits.is_empty() {
+        return Ok(None);
+    }
+    let Ok(original_text) = std::fs::read_to_string(&p) else {
+        return Ok(None);
+    };
+    let norm_orig = original_text.replace("\r\n", "\n");
+    let Ok((spans, match_lines)) = plan_batch_edits(&norm_orig, edits) else {
+        return Ok(None);
+    };
+    if spans.is_empty() {
+        return Ok(None);
+    }
+
+    const MAX_LINES: usize = 80;
+    let first_line = match_lines.first().copied().unwrap_or(1);
+    let orig_lines: Vec<String> = norm_orig.lines().map(String::from).collect();
+    let ctx_before_start = (first_line - 1).saturating_sub(2);
+    let mut removed = Vec::new();
+    let mut added = Vec::new();
+    let mut truncated = false;
+
+    for (i, sp) in spans.iter().enumerate() {
+        if spans.len() > 1 {
+            let line_no = match_lines.get(i).copied().unwrap_or(1);
+            removed.push(format!("@@ edit {} (line {}) @@", i + 1, line_no));
+            added.push(format!("@@ edit {} (line {}) @@", i + 1, line_no));
+        }
+        for l in norm_orig[sp.start..sp.end].lines() {
+            if removed.len() < MAX_LINES {
+                removed.push(l.to_string());
+            } else {
+                truncated = true;
+            }
+        }
+        for l in sp.replacement.lines() {
+            if added.len() < MAX_LINES {
+                added.push(l.to_string());
+            } else {
+                truncated = true;
+            }
+        }
+    }
+
+    Ok(Some(DiffPreview {
+        path: p.to_string_lossy().to_string(),
+        is_new_file: false,
+        start_line: first_line,
+        context_before: orig_lines[ctx_before_start..(first_line - 1)].to_vec(),
+        removed_lines: removed,
+        added_lines: added,
+        context_after: Vec::new(),
+        truncated,
+    }))
+}
+
+/// Apply multiple non-overlapping search-and-replace edits atomically (all succeed or none apply).
+pub fn edit_file_batch(
+    path: &str,
+    edits: &[BatchEdit],
+    roots: &[PathBuf],
+) -> Result<Value, GuardError> {
+    let p = guard_path(path, roots)?;
+    if p.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(SCRATCHPAD_NAME))
+    {
+        return Err(GuardError::InvalidTraversal(
+            "Direct edits to scratchpad.md are forbidden; use update_scratchpad instead."
+                .to_string(),
+        ));
+    }
+    if !p.exists() {
+        return Ok(json!({"ok": false, "error": format!("File does not exist: {path}")}));
+    }
+    if !p.is_file() {
+        return Ok(json!({"ok": false, "error": format!("Not a file: {path}")}));
+    }
+    if edits.is_empty() {
+        return Ok(json!({"ok": false, "error": "edits list cannot be empty"}));
+    }
+
+    let original_text = match std::fs::read_to_string(&p) {
+        Ok(t) => t,
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+            return Ok(json!({"ok": false, "error": "File is not valid UTF-8 text"}));
+        }
+        Err(err) => return Ok(json!({"ok": false, "error": err.to_string()})),
+    };
+    let had_crlf = original_text.contains("\r\n");
+    let norm_orig = original_text.replace("\r\n", "\n");
+
+    let (spans, match_lines) = match plan_batch_edits(&norm_orig, edits) {
+        Ok(plan) => plan,
+        Err(errs) => {
+            return Ok(json!({
+                "ok": false,
+                "error": format!("Atomic batch edit aborted (0 edits applied): {}", errs.join("; ")),
+                "errors": errs,
+                "path": p.to_string_lossy(),
+            }));
+        }
+    };
+
+    let mut updated_lf = norm_orig;
+    for sp in spans.iter().rev() {
+        updated_lf.replace_range(sp.start..sp.end, &sp.replacement);
+    }
+
+    let final_text = if had_crlf && !updated_lf.contains("\r\n") {
+        updated_lf.replace('\n', "\r\n")
+    } else {
+        updated_lf
+    };
+
+    if let Err(err) = std::fs::write(&p, final_text.as_bytes()) {
+        return Ok(json!({"ok": false, "error": err.to_string()}));
+    }
+
+    Ok(json!({
+        "ok": true,
+        "path": p.to_string_lossy(),
+        "edits_applied": edits.len(),
+        "replacements": spans.len(),
+        "matched_lines": match_lines,
+        "new_line_count": final_text.lines().count(),
+    }))
+}
+
 /// Compute before/after `DiffPreview` for exact search-and-replace `edit_file` HITL cards.
 pub fn preview_search_replace_diff(
     path: &str,
@@ -375,5 +592,32 @@ mod tests {
         assert_eq!(miss["ok"], false);
 
         assert!(edit_file_lines(&f_out.to_string_lossy(), 1, 1, "hacked", &roots, false).is_err());
+
+        // Atomic batch edit test
+        let batch_file = allowed.join("batch.rs");
+        std::fs::write(&batch_file, "fn a() { 1 }\nfn b() { 2 }\nfn c() { 3 }\n").unwrap();
+        let edits = vec![
+            BatchEdit { target: "fn a() { 1 }".into(), replacement: "fn a() { 10 }".into(), replace_all: false },
+            BatchEdit { target: "fn c() { 3 }".into(), replacement: "fn c() { 30 }".into(), replace_all: false },
+        ];
+        let diff_b = preview_batch_edit_diff(&batch_file.to_string_lossy(), &edits, &roots).unwrap().unwrap();
+        assert_eq!(diff_b.start_line, 1);
+        assert!(diff_b.added_lines.iter().any(|l| l.contains("30")));
+        let res_b = edit_file_batch(&batch_file.to_string_lossy(), &edits, &roots).unwrap();
+        assert_eq!(res_b["ok"], true);
+        assert_eq!(res_b["replacements"], 2);
+        assert_eq!(
+            std::fs::read_to_string(&batch_file).unwrap(),
+            "fn a() { 10 }\nfn b() { 2 }\nfn c() { 30 }\n"
+        );
+
+        // Atomic rollback when one edit fails
+        let bad_edits = vec![
+            BatchEdit { target: "fn a() { 10 }".into(), replacement: "fn a() { 99 }".into(), replace_all: false },
+            BatchEdit { target: "missing_fn".into(), replacement: "x".into(), replace_all: false },
+        ];
+        let fail_b = edit_file_batch(&batch_file.to_string_lossy(), &bad_edits, &roots).unwrap();
+        assert_eq!(fail_b["ok"], false);
+        assert!(std::fs::read_to_string(&batch_file).unwrap().contains("fn a() { 10 }"));
     }
 }

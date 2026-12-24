@@ -41,16 +41,37 @@ pub(crate) fn spawn_shell_command_with_kind(
     cwd: &Path,
     shell_kind: Option<&str>,
 ) -> std::io::Result<tokio::process::Child> {
+    spawn_shell_command_io(cmd, cwd, shell_kind, false)
+}
+
+#[cfg(windows)]
+pub(crate) fn spawn_shell_command_interactive(
+    cmd: &str,
+    cwd: &Path,
+    shell_kind: Option<&str>,
+) -> std::io::Result<tokio::process::Child> {
+    spawn_shell_command_io(cmd, cwd, shell_kind, true)
+}
+
+#[cfg(windows)]
+fn spawn_shell_command_io(
+    cmd: &str,
+    cwd: &Path,
+    shell_kind: Option<&str>,
+    pipe_stdin: bool,
+) -> std::io::Result<tokio::process::Child> {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let clean_cwd = strip_windows_verbatim(cwd.to_path_buf());
     let kind = shell_kind
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_else(|| "powershell".to_string());
+    let stdin_cfg = || if pipe_stdin { Stdio::piped() } else { Stdio::null() };
 
     if kind == "cmd" || kind == "cmd.exe" {
         let mut c = Command::new("cmd.exe");
         c.args(["/C", cmd])
             .current_dir(&clean_cwd)
+            .stdin(stdin_cfg())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW)
@@ -64,6 +85,7 @@ pub(crate) fn spawn_shell_command_with_kind(
         let full = format!("cd '{escaped_cwd}' && {cmd}");
         let mut w = Command::new("wsl.exe");
         w.args(["-d", "Ubuntu", "--", "bash", "-lc", &full])
+            .stdin(stdin_cfg())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW)
@@ -88,6 +110,7 @@ pub(crate) fn spawn_shell_command_with_kind(
         &ps_script,
     ])
     .current_dir(&clean_cwd)
+    .stdin(stdin_cfg())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
     .creation_flags(CREATE_NO_WINDOW)
@@ -100,6 +123,7 @@ pub(crate) fn spawn_shell_command_with_kind(
             fallback
                 .args(["/C", cmd])
                 .current_dir(&clean_cwd)
+                .stdin(stdin_cfg())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .creation_flags(CREATE_NO_WINDOW)
@@ -116,6 +140,25 @@ pub(crate) fn spawn_shell_command_with_kind(
     cwd: &Path,
     shell_kind: Option<&str>,
 ) -> std::io::Result<tokio::process::Child> {
+    spawn_shell_command_io(cmd, cwd, shell_kind, false)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn spawn_shell_command_interactive(
+    cmd: &str,
+    cwd: &Path,
+    shell_kind: Option<&str>,
+) -> std::io::Result<tokio::process::Child> {
+    spawn_shell_command_io(cmd, cwd, shell_kind, true)
+}
+
+#[cfg(not(windows))]
+fn spawn_shell_command_io(
+    cmd: &str,
+    cwd: &Path,
+    shell_kind: Option<&str>,
+    pipe_stdin: bool,
+) -> std::io::Result<tokio::process::Child> {
     let shell = match shell_kind.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("bash") => "/bin/bash",
         Some("sh") => "/bin/sh",
@@ -128,6 +171,7 @@ pub(crate) fn spawn_shell_command_with_kind(
         .arg("-c")
         .arg(cmd)
         .current_dir(cwd)
+        .stdin(if pipe_stdin { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)

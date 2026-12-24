@@ -59,3 +59,12 @@ if ($pidNum) {
 if (Test-Path $PidFile) {
     Remove-Item $PidFile -Force -ErrorAction SilentlyContinue
 }
+
+# Stop optional native Windows Voice Worker if running
+$VoiceTask = "Local-Agent-Rs-Voice"
+if (Get-ScheduledTask -TaskName $VoiceTask -ErrorAction SilentlyContinue) {
+    Stop-ScheduledTask -TaskName $VoiceTask -ErrorAction SilentlyContinue
+}
+Get-CimInstance Win32_Process -Filter "CommandLine LIKE '%voice-server%server.py%'" -ErrorAction SilentlyContinue | ForEach-Object {
+    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+}

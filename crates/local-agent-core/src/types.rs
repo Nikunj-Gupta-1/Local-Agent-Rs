@@ -300,10 +300,10 @@ impl ToolGroup {
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::FileManagement => "move_file, copy_file, delete_file, make_dir — moving, renaming, duplicating, or deleting files/folders",
-            Self::BackgroundProcesses => "start_process, read_process_output, stop_process — running dev servers, watchers, or long-lived background tasks",
+            Self::FileManagement => "manage_files(action=move|copy|delete|mkdir) — moving, renaming, copying, deleting, or creating files/folders",
+            Self::BackgroundProcesses => "manage_process(action=start|read|send_input|stop|list) — running dev servers, watchers, or interactive background processes",
             Self::ApiAndDiff => "http_request, diff_files — calling local/remote HTTP endpoints and comparing files with unified diffs",
-            Self::DocumentsAndOs => "read_document (PDF/DOCX/XLSX/CSV), download_file, clipboard_read, clipboard_write",
+            Self::DocumentsAndOs => "download_file, clipboard(action=read|write) — downloading remote URLs and reading/writing system clipboard",
         }
     }
 
@@ -488,6 +488,112 @@ impl ToolCall {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentKind {
+    Image,
+    Document,
+    Text,
+    Binary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentRef {
+    pub id: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub kind: AttachmentKind,
+    pub path: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactComment {
+    pub id: String,
+    #[serde(default)]
+    pub quote: String,
+    pub comment: String,
+    pub created_at: String,
+    #[serde(default)]
+    pub resolved: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactRecord {
+    pub id: String,
+    pub session_id: String,
+    pub title: String,
+    pub kind: String,
+    pub content: String,
+    pub version: usize,
+    pub status: String,
+    #[serde(default)]
+    pub comments: Vec<ArtifactComment>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleTriggerKind {
+    #[default]
+    Cron,
+    Once,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleRecord {
+    pub id: String,
+    pub name: String,
+    pub prompt: String,
+    pub trigger_kind: ScheduleTriggerKind,
+    #[serde(default)]
+    pub cron_expr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_at_utc: Option<String>,
+    pub enabled: bool,
+    #[serde(default)]
+    pub workspace_root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<ProviderKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub assistant_mode: AssistantMode,
+    #[serde(default = "default_true")]
+    pub web_enabled: bool,
+    #[serde(default)]
+    pub allow_writes: bool,
+    #[serde(default)]
+    pub reuse_session: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run_at: Option<String>,
+    #[serde(default)]
+    pub last_status: String,
+    #[serde(default)]
+    pub last_summary: String,
+    #[serde(default)]
+    pub run_count: u64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleRunRecord {
+    pub id: String,
+    pub schedule_id: String,
+    pub session_id: String,
+    pub started_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    pub status: String,
+    pub summary: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: Role,
@@ -498,6 +604,8 @@ pub struct ChatMessage {
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AttachmentRef>,
 }
 
 impl ChatMessage {
@@ -508,6 +616,7 @@ impl ChatMessage {
             tool_calls: Vec::new(),
             tool_call_id: None,
             name: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -518,6 +627,21 @@ impl ChatMessage {
             tool_calls: Vec::new(),
             tool_call_id: None,
             name: None,
+            attachments: Vec::new(),
+        }
+    }
+
+    pub fn user_with_attachments(
+        content: impl Into<String>,
+        attachments: Vec<AttachmentRef>,
+    ) -> Self {
+        Self {
+            role: Role::User,
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            name: None,
+            attachments,
         }
     }
 
@@ -528,6 +652,7 @@ impl ChatMessage {
             tool_calls: Vec::new(),
             tool_call_id: None,
             name: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -538,6 +663,7 @@ impl ChatMessage {
             tool_calls,
             tool_call_id: None,
             name: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -552,6 +678,7 @@ impl ChatMessage {
             tool_calls: Vec::new(),
             tool_call_id: Some(tool_call_id.into()),
             name: Some(name.into()),
+            attachments: Vec::new(),
         }
     }
 }
@@ -810,6 +937,13 @@ pub enum AgentEvent {
     AskUser {
         action_id: String,
         question: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        options: Vec<String>,
+        #[serde(default)]
+        multi_select: bool,
+    },
+    ArtifactUpdated {
+        artifact: ArtifactRecord,
     },
     UserSteered {
         message: String,

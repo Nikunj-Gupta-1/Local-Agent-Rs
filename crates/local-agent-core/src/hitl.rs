@@ -1,4 +1,4 @@
-use crate::tools::is_mutating_tool;
+use crate::tools::{is_mutating_tool, is_mutating_tool_call};
 use crate::types::{AgentEvent, DiffPreview, HitlResponse, SafetyMode};
 use chrono::Utc;
 use std::collections::HashMap;
@@ -103,6 +103,22 @@ impl HitlGate {
         }
     }
 
+    /// Action-aware HITL check for v2.0 consolidated multi-action tools (`manage_process`, `clipboard`, `manage_schedule`).
+    pub fn tool_needs_approval_with_args(
+        safety_mode: SafetyMode,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> bool {
+        if tool_name == "ask_user" {
+            return true;
+        }
+        match safety_mode {
+            SafetyMode::Strict => true,
+            SafetyMode::Safe => is_mutating_tool_call(tool_name, args),
+            SafetyMode::Auto => false,
+        }
+    }
+
     pub fn build_approval_event(
         action_id: String,
         tool_name: &str,
@@ -115,9 +131,25 @@ impl HitlGate {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            let options: Vec<String> = args
+                .get("options")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let multi_select = args
+                .get("multi_select")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
             AgentEvent::AskUser {
                 action_id,
                 question,
+                options,
+                multi_select,
             }
         } else {
             AgentEvent::ToolApprovalRequired {

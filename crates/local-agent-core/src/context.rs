@@ -231,6 +231,7 @@ fn compact_tool_message(msg: &ChatMessage, offload_dir: Option<&Path>) -> ChatMe
         tool_calls: Vec::new(),
         tool_call_id: msg.tool_call_id.clone(),
         name: msg.name.clone(),
+        attachments: Vec::new(),
     }
 }
 

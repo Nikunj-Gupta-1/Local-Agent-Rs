@@ -157,7 +157,18 @@ impl GeminiProvider {
                     }
                 }
                 Role::User => {
-                    push_role_parts(&mut contents, "user", vec![json!({"text": msg.content})]);
+                    let mut parts = vec![json!({"text": msg.content})];
+                    if !msg.attachments.is_empty() {
+                        for img in crate::vision::encode_message_images(&msg.attachments) {
+                            parts.push(json!({
+                                "inlineData": {
+                                    "mimeType": img.mime_type,
+                                    "data": img.base64_data,
+                                }
+                            }));
+                        }
+                    }
+                    push_role_parts(&mut contents, "user", parts);
                 }
                 Role::Assistant => {
                     let mut parts = Vec::new();

@@ -27,6 +27,11 @@ import {
   Zap,
   Layers,
   AlertTriangle,
+  Paperclip,
+  FileText,
+  Clock,
+  X,
+  FolderPlus,
 } from 'lucide-react';
 import { api, AuthError, LocalModelBusyError } from './api';
 import {
@@ -39,7 +44,9 @@ import {
 import {
   PROVIDER_META,
   type AgentEvent,
+  type ArtifactRecord,
   type AssistantMode,
+  type AttachmentRef,
   type AuthStatus,
   type ContextMode,
   type DaemonStateResponse,
@@ -64,6 +71,14 @@ import {
   SettingsModal,
 } from './components/Modals';
 import { DevicesModal, LocalBusyModal, SkillsModal } from './components/V15Modals';
+import { ArtifactDrawer } from './components/ArtifactDrawer';
+import { SchedulesModal } from './components/SchedulesModal';
+import {
+  useVoiceRecorder,
+  VoiceButtons,
+  VoicePlayer,
+  VoiceStatusBanner,
+} from './components/VoiceBar';
 
 const QUICK_PROMPTS = [
   'Research the latest developments in local LLMs and write a structured briefing with sources.',
@@ -142,9 +157,62 @@ export function App() {
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [mobileControlsOpen, setMobileControlsOpen] = useState(false);
   const [activeModal, setActiveModal] = useState<
-    null | 'settings' | 'memory' | 'connect' | 'folder' | 'skills' | 'devices' | { preview: string }
+    | null
+    | 'settings'
+    | 'memory'
+    | 'connect'
+    | 'folder'
+    | 'skills'
+    | 'devices'
+    | 'schedules'
+    | { preview: string }
   >(null);
   const [toast, setToast] = useState<string | null>(null);
+
+  // v2.0 Artifacts, Streaming Uploads & Remote Voice state
+  const [artifacts, setArtifacts] = useState<ArtifactRecord[]>([]);
+  const [artifactDrawerOpen, setArtifactDrawerOpen] = useState(false);
+  const [activeArtifactId, setActiveArtifactId] = useState<string | null>(null);
+  const [pendingAttachments, setPendingAttachments] = useState<AttachmentRef[]>([]);
+  const [uploadingFiles, setUploadingFiles] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
+  const [handsFreeVoice, setHandsFreeVoice] = useState(false);
+  const [voiceSpeaking, setVoiceSpeaking] = useState(false);
+  const [magicDnsHttpsUrl, setMagicDnsHttpsUrl] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const voiceSpeechBufRef = useRef('');
+  const handsFreeRef = useRef(false);
+  handsFreeRef.current = handsFreeVoice;
+  const stateRef = useRef<DaemonStateResponse | null>(null);
+  stateRef.current = state;
+  const voicePlayerRef = useRef<VoicePlayer | null>(null);
+  if (!voicePlayerRef.current) {
+    voicePlayerRef.current = new VoicePlayer(
+      (sp) => setVoiceSpeaking(sp),
+      () => stateRef.current?.config.voice,
+      (err) => {
+        setToast(err);
+      }
+    );
+  }
+  const handleSendRef = useRef<(overrideText?: string) => Promise<void>>(async () => {});
+  const voice = useVoiceRecorder({
+    voiceCfg: state?.config.voice,
+    isStreaming,
+    speaking: voiceSpeaking,
+    handsFree: handsFreeVoice,
+    onUnlockAudio: () => voicePlayerRef.current?.unlock(),
+    onStopSpeaking: () => voicePlayerRef.current?.stop(),
+    onTranscriptReady: (txt, autoSend) => {
+      if (autoSend) {
+        void handleSendRef.current(txt);
+      } else {
+        setPrompt((prev) => (prev ? `${prev} ${txt}` : txt));
+        composerRef.current?.focus();
+      }
+    },
+    magicDnsHttpsUrl,
+  });
 
   const abortRef = useRef<AbortController | null>(null);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
@@ -196,6 +264,20 @@ export function App() {
         setStatusLine(ev.message);
       } else if (ev.type === 'token' || ev.type === 'thinking') {
         setStatusLine(null);
+        if (ev.type === 'token' && handsFreeRef.current) {
+          voiceSpeechBufRef.current += ev.content;
+          const m = voiceSpeechBufRef.current.match(/^([\s\S]*?[.!?])(\s+|$)([\s\S]*)$/);
+          if (m && m[1].trim().length >= 20 && !voiceSpeechBufRef.current.includes('```')) {
+            voicePlayerRef.current?.enqueueText(m[1]);
+            voiceSpeechBufRef.current = m[3] ?? '';
+          }
+        }
+      } else if (ev.type === 'artifact_updated') {
+        setArtifacts((prev) => {
+          const rest = prev.filter((a) => a.id !== ev.artifact.id);
+          return [ev.artifact, ...rest];
+        });
+        setActiveArtifactId(ev.artifact.id);
       } else if (ev.type === 'usage_metrics') {
         setMetrics(ev.metrics);
       } else if (ev.type === 'scratchpad_updated') {
@@ -225,6 +307,10 @@ export function App() {
         });
       } else if (ev.type === 'complete') {
         setStatusLine(null);
+        if (handsFreeRef.current && voiceSpeechBufRef.current.trim()) {
+          voicePlayerRef.current?.enqueueText(voiceSpeechBufRef.current);
+          voiceSpeechBufRef.current = '';
+        }
         setState((prev) =>
           prev ? { ...prev, scratchpad: ev.scratchpad, active_session_id: ev.session_id } : prev
         );
@@ -291,6 +377,18 @@ export function App() {
         setTimeline(storedEventsToTimeline(st.active_timeline_events, st.active_history));
       }
       refreshTree(st.active_session_id);
+      api
+        .listArtifacts(st.active_session_id)
+        .then((res) => setArtifacts(res.artifacts))
+        .catch(() => {});
+      api
+        .getServerInfo()
+        .then((info) => {
+          if (info.tailscale_dns) {
+            setMagicDnsHttpsUrl(`https://${info.tailscale_dns.replace(/\.$/, '')}`);
+          }
+        })
+        .catch(() => {});
       if (syncTimeline && st.is_running) {
         attachToRunningSession(st.active_session_id);
       }
@@ -413,13 +511,63 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isStreaming, currentSessionId]);
 
+  async function handleUploadFiles(files: FileList | File[]) {
+    const arr = Array.from(files);
+    if (!arr.length) return;
+    const sid = sessionIdRef.current ?? state?.active_session_id;
+    if (!sid) return;
+    setUploadingFiles(true);
+    try {
+      const res = await api.uploadFiles(sid, arr);
+      setPendingAttachments((prev) => [...prev, ...res.attachments]);
+      showToast(`Attached ${res.count} file(s)`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'File upload failed');
+    } finally {
+      setUploadingFiles(false);
+    }
+  }
+
+  async function handlePromoteToArtifact(content: string) {
+    const sid = sessionIdRef.current ?? state?.active_session_id;
+    if (!sid) return;
+    const firstLine =
+      content
+        .split('\n')
+        .map((l) => l.replace(/^#+\s*/, '').trim())
+        .find((l) => l.length > 0)
+        ?.slice(0, 56) || 'Assistant Output';
+    try {
+      const res = await api.createArtifact(sid, {
+        title: firstLine,
+        kind: 'document',
+        content,
+      });
+      setArtifacts((prev) => [res.artifact, ...prev.filter((a) => a.id !== res.artifact.id)]);
+      setActiveArtifactId(res.artifact.id);
+      setArtifactDrawerOpen(true);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not create artifact');
+    }
+  }
+
   async function handleSend(overrideText?: string) {
-    const text = (overrideText ?? prompt).trim();
+    const rawText = (overrideText ?? prompt).trim();
+    const attached = overrideText ? [] : pendingAttachments;
+    const text =
+      rawText ||
+      (attached.length > 0
+        ? `Please inspect the attached file(s): ${attached.map((a) => a.filename).join(', ')}`
+        : '');
     if (!text || isStreaming) return;
 
     const mySeq = ++runSeqRef.current;
     const userMsgId = nextTimelineId('user');
-    setPrompt('');
+    voiceSpeechBufRef.current = '';
+    if (!overrideText) {
+      setPrompt('');
+      setPendingAttachments([]);
+    }
     if (composerRef.current) {
       composerRef.current.style.height = 'auto';
     }
@@ -430,7 +578,7 @@ export function App() {
 
     setTimeline((prev) => [
       ...sealOpenBlocks(prev),
-      { id: userMsgId, kind: 'user', content: text },
+      { id: userMsgId, kind: 'user', content: text, attachments: attached },
     ]);
 
     const controller = new AbortController();
@@ -445,7 +593,8 @@ export function App() {
           if (runSeqRef.current !== mySeq) return;
           handleStreamEvent(ev);
         },
-        controller.signal
+        controller.signal,
+        attached
       );
     } catch (err) {
       if (runSeqRef.current !== mySeq) return;
@@ -474,6 +623,7 @@ export function App() {
       }
     }
   }
+  handleSendRef.current = handleSend;
 
   async function handleStop() {
     const activeController = abortRef.current;
@@ -914,6 +1064,31 @@ export function App() {
 
               <button
                 type="button"
+                onClick={() => setArtifactDrawerOpen(true)}
+                className="flex min-h-10 px-2 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 items-center gap-1.5 text-xs font-medium cursor-pointer"
+                title="View & comment on session Artifacts"
+              >
+                <FileText className="w-4 h-4 text-sky-400" />
+                <span className="hidden xl:inline">Artifacts</span>
+                {artifacts.length > 0 && (
+                  <span className="px-1.5 py-0.5 rounded-full bg-sky-500/15 text-sky-600 dark:text-sky-300 text-[10px] font-mono">
+                    {artifacts.length}
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveModal('schedules')}
+                className="hidden sm:flex min-h-10 px-2 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 items-center gap-1.5 text-xs font-medium cursor-pointer"
+                title="24/7 Scheduled Automations (Cron & Timers)"
+              >
+                <Clock className="w-4 h-4 text-emerald-400" />
+                <span className="hidden 2xl:inline">Schedules</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setActiveModal('skills')}
                 className="hidden sm:flex min-h-10 px-2.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 items-center gap-1.5 text-xs font-medium cursor-pointer"
                 title="Manage Local Agent Skills (SKILL.md)"
@@ -1272,7 +1447,18 @@ export function App() {
                   key={item.id}
                   item={item}
                   showThinking={state.config.agents.enable_thinking}
+                  sessionId={state.active_session_id}
                   onRespondHitl={handleRespondHitl}
+                  onOpenArtifact={(aid) => {
+                    setActiveArtifactId(aid);
+                    setArtifactDrawerOpen(true);
+                  }}
+                  onPromoteToArtifact={handlePromoteToArtifact}
+                  onSpeakText={(txt) => {
+                    voicePlayerRef.current?.unlock();
+                    voicePlayerRef.current?.stop();
+                    voicePlayerRef.current?.enqueueText(txt);
+                  }}
                 />
               ))
             )}
@@ -1406,12 +1592,163 @@ export function App() {
               );
             })()}
 
-            {/* Multi-line Composer */}
-            <div className="flex items-end gap-2 rounded-2xl border border-slate-300 dark:border-slate-700/90 bg-slate-50 dark:bg-slate-900/90 p-1.5 focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-500/25 transition">
+            {/* Live Voice Status & HTTPS/Mic Error Banner */}
+            <VoiceStatusBanner
+              voice={voice}
+              handsFree={handsFreeVoice}
+              isStreaming={isStreaming}
+              speaking={voiceSpeaking}
+              onStopSpeaking={() => voicePlayerRef.current?.stop()}
+              onStopHandsFree={() => {
+                setHandsFreeVoice(false);
+                voice.stopRecording();
+                voicePlayerRef.current?.stop();
+              }}
+              magicDnsHttpsUrl={magicDnsHttpsUrl}
+            />
+
+            {/* Pending Uploaded Attachment Chips */}
+            {pendingAttachments.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {pendingAttachments.map((att) => (
+                  <div
+                    key={att.id}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border border-indigo-500/30 bg-indigo-500/10 text-xs text-indigo-700 dark:text-indigo-200"
+                  >
+                    {att.kind === 'image' ? (
+                      <img
+                        src={`/v1/sessions/${encodeURIComponent(state.active_session_id)}/uploads/${encodeURIComponent(att.id)}`}
+                        alt={att.filename}
+                        className="w-5 h-5 rounded object-cover"
+                      />
+                    ) : (
+                      <Paperclip className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span className="truncate max-w-44">{att.filename}</span>
+                    <span className="text-[10px] opacity-65">
+                      {att.size_bytes > 1024 * 1024
+                        ? `${(att.size_bytes / (1024 * 1024)).toFixed(1)}MB`
+                        : `${Math.max(1, Math.round(att.size_bytes / 1024))}KB`}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          const res = await api.copyUploadToWorkspace(
+                            state.active_session_id,
+                            att.id
+                          );
+                          showToast(`Copied to workspace: ${res.destination.split(/[/\\]/).pop()}`);
+                          refreshTree(state.active_session_id);
+                        } catch (e) {
+                          showToast(e instanceof Error ? e.message : 'Copy failed');
+                        }
+                      }}
+                      className="text-slate-400 hover:text-emerald-500 cursor-pointer"
+                      title="Copy file into active workspace folder"
+                    >
+                      <FolderPlus className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPendingAttachments((prev) => prev.filter((x) => x.id !== att.id));
+                        api.deleteUpload(state.active_session_id, att.id).catch(() => {});
+                      }}
+                      className="text-slate-400 hover:text-rose-400 cursor-pointer"
+                      title="Remove attachment"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Hidden Universal File Input */}
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                if (e.target.files?.length) {
+                  void handleUploadFiles(e.target.files);
+                  e.target.value = '';
+                }
+              }}
+            />
+
+            {/* Multi-line Composer (Drag-Drop + Paste + Paperclip + Voice) */}
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragActive(true);
+              }}
+              onDragLeave={() => setDragActive(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDragActive(false);
+                if (e.dataTransfer.files?.length) {
+                  void handleUploadFiles(e.dataTransfer.files);
+                }
+              }}
+              className={`flex items-end gap-1.5 rounded-2xl border p-1.5 focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-500/25 transition ${
+                dragActive
+                  ? 'border-indigo-500 bg-indigo-500/10'
+                  : 'border-slate-300 dark:border-slate-700/90 bg-slate-50 dark:bg-slate-900/90'
+              }`}
+            >
+              <button
+                type="button"
+                disabled={uploadingFiles}
+                onClick={() => fileInputRef.current?.click()}
+                className="h-10 w-10 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 flex items-center justify-center cursor-pointer shrink-0"
+                title="Upload any document, PDF, PPTX, DOCX, XLSX, EPUB, code, or image (any size)"
+              >
+                {uploadingFiles ? (
+                  <Loader2 className="w-4 h-4 animate-spin text-indigo-500" />
+                ) : (
+                  <Paperclip className="w-4 h-4" />
+                )}
+              </button>
+
+              <VoiceButtons
+                voice={voice}
+                isStreaming={isStreaming}
+                speaking={voiceSpeaking}
+                handsFree={handsFreeVoice}
+                onToggleHandsFree={() => {
+                  voicePlayerRef.current?.unlock();
+                  setHandsFreeVoice((prev) => {
+                    const next = !prev;
+                    if (next) {
+                      showToast('Live Voice ON — listening now');
+                      window.setTimeout(() => {
+                        void voice.startRecording();
+                      }, 50);
+                    } else {
+                      voice.stopRecording();
+                      voicePlayerRef.current?.stop();
+                      showToast('Live Voice OFF');
+                    }
+                    return next;
+                  });
+                }}
+                onStopSpeaking={() => voicePlayerRef.current?.stop()}
+              />
+
               <textarea
                 ref={composerRef}
                 rows={1}
                 value={prompt}
+                onPaste={(e) => {
+                  const files = Array.from(e.clipboardData?.files ?? []);
+                  if (files.length > 0) {
+                    e.preventDefault();
+                    void handleUploadFiles(files);
+                  }
+                }}
                 onChange={(e) => {
                   setPrompt(e.target.value);
                   e.target.style.height = 'auto';
@@ -1423,12 +1760,16 @@ export function App() {
                     handleSend();
                   }
                 }}
-                placeholder="Ask anything, @file, or /skill <name>…"
-                className="flex-1 resize-none overflow-y-hidden bg-transparent px-2.5 py-2 text-sm leading-6 text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none min-h-10 max-h-40"
+                placeholder={
+                  dragActive
+                    ? 'Drop files or images here to attach…'
+                    : 'Ask anything, drop/paste files, or tap mic…'
+                }
+                className="flex-1 resize-none overflow-y-hidden bg-transparent px-2 py-2 text-sm leading-6 text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none min-h-10 max-h-40"
               />
               <button
                 type="button"
-                disabled={isStreaming || !prompt.trim()}
+                disabled={isStreaming || (!prompt.trim() && pendingAttachments.length === 0)}
                 onClick={() => handleSend()}
                 className="min-h-10 min-w-10 px-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white flex items-center justify-center gap-1.5 transition cursor-pointer shrink-0"
                 aria-label="Send prompt"
@@ -1535,6 +1876,36 @@ export function App() {
           }}
         />
       )}
+      {activeModal === 'schedules' && (
+        <SchedulesModal
+          open
+          onClose={() => setActiveModal(null)}
+          onOpenSession={(sid) => void handleSelectSession(sid)}
+        />
+      )}
+      <ArtifactDrawer
+        open={artifactDrawerOpen}
+        artifacts={artifacts}
+        activeArtifactId={activeArtifactId}
+        onSelectArtifact={(aid) => setActiveArtifactId(aid)}
+        onClose={() => setArtifactDrawerOpen(false)}
+        onSubmitReview={async (aid, comments, approved, generalNote) => {
+          const res = await api.reviewArtifact(state.active_session_id, aid, {
+            comments,
+            approved,
+            general_note: generalNote,
+          });
+          setArtifacts((prev) =>
+            prev.map((a) => (a.id === res.artifact.id ? res.artifact : a))
+          );
+          void handleSend(res.review_prompt);
+        }}
+        onDeleteArtifact={async (aid) => {
+          await api.deleteArtifact(state.active_session_id, aid);
+          setArtifacts((prev) => prev.filter((a) => a.id !== aid));
+          if (activeArtifactId === aid) setActiveArtifactId(null);
+        }}
+      />
       {activeModal === 'devices' && (
         <DevicesModal
           currentClientId={clientIdRef.current}

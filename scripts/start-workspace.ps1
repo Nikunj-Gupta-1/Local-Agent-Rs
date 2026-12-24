@@ -98,6 +98,27 @@ if (-not $ready) {
 }
 
 $livePid = if (-not $usedTask -and $proc) { $proc.Id } elseif (Test-Path $PidFile) { (Get-Content $PidFile -Raw | ConvertFrom-Json).pid } else { "?" }
+
+# Auto-start native Windows CPU Voice Worker if installed
+$VoiceTask = "Local-Agent-Rs-Voice"
+$VoiceLive = $false
+try {
+    $vh = Invoke-RestMethod -Uri "http://127.0.0.1:8178/health" -TimeoutSec 2
+    if ($vh.ok) { $VoiceLive = $true }
+} catch {}
+if (-not $VoiceLive -and (Get-ScheduledTask -TaskName $VoiceTask -ErrorAction SilentlyContinue)) {
+    Start-ScheduledTask -TaskName $VoiceTask
+    $vDeadline = (Get-Date).AddSeconds(8)
+    while ((Get-Date) -lt $vDeadline) {
+        try {
+            $vh = Invoke-RestMethod -Uri "http://127.0.0.1:8178/health" -TimeoutSec 2
+            if ($vh.ok) { $VoiceLive = $true; break }
+        } catch {
+            Start-Sleep -Milliseconds 300
+        }
+    }
+}
+
 $info = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/v1/server/info" -TimeoutSec 3
 Write-Host ""
 Write-Host "Local-Agent-Rs Workspace Server is LIVE (PID $livePid)" -ForegroundColor Green
@@ -108,6 +129,10 @@ if ($info.tailscale_url) {
 }
 if ($info.tailscale_dns_url) {
     Write-Host "  MagicDNS URL:  $($info.tailscale_dns_url)" -ForegroundColor Cyan
+    Write-Host "  HTTPS (Voice): https://$($info.tailscale_dns.TrimEnd('.'))" -ForegroundColor Cyan
+}
+if ($VoiceLive) {
+    Write-Host "  Local Voice:   ONLINE (http://127.0.0.1:8178 · CPU Whisper + Kokoro-82M)" -ForegroundColor Green
 }
 Write-Host "  Access Token:  $($info.access_token)" -ForegroundColor Yellow
 Write-Host "  Logs:          $StdErrLog"

@@ -5,6 +5,7 @@ use crate::auth::{
 use crate::network::{detect_network_info, NetworkInfo};
 use crate::presence::{parse_device_label, PresenceRegistry};
 use crate::static_web::serve_web_asset;
+use crate::v2_routes::{build_v2_routes, spawn_scheduler_loop, V2State};
 use async_stream::stream;
 use axum::extract::{ConnectInfo, Path as AxumPath, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
@@ -25,9 +26,9 @@ use local_agent_core::tools::files::{list_workspace_tree, read_file, stat_file};
 use local_agent_core::tools::guard::{strip_windows_verbatim, GuardError};
 use local_agent_core::tools::web::web_search;
 use local_agent_core::types::{
-    AgentEvent, AssistantMode, ChatMessage, ClassifierMode, ConnectionTestResult, ContextMode,
-    HitlResponse, LocalLockConflict, LocalLockPolicy, MemoryItem, ProviderKind, SafetyMode,
-    ScratchpadSnapshot, SessionOverrides, ToolGroup, WebSearchBackend,
+    AgentEvent, AssistantMode, AttachmentRef, ChatMessage, ClassifierMode, ConnectionTestResult,
+    ContextMode, HitlResponse, LocalLockConflict, LocalLockPolicy, MemoryItem, ProviderKind,
+    SafetyMode, ScratchpadSnapshot, SessionOverrides, ToolGroup, WebSearchBackend,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
@@ -136,6 +137,19 @@ pub struct SkillsConfigPatch {
 
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]
+pub struct VoiceConfigPatch {
+    pub enabled: Option<bool>,
+    pub worker_url: Option<String>,
+    pub stt_backend: Option<String>,
+    pub tts_backend: Option<String>,
+    pub tts_voice: Option<String>,
+    pub tts_speed: Option<f32>,
+    pub hands_free_silence_ms: Option<u64>,
+    pub auto_speak: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
 pub struct ConfigPatch {
     pub full_config: Option<AppConfig>,
     pub active_provider: Option<ProviderKind>,
@@ -169,6 +183,7 @@ pub struct ConfigPatch {
     pub local_lock_grace_secs: Option<u64>,
     pub web: Option<WebConfigPatch>,
     pub skills: Option<SkillsConfigPatch>,
+    pub voice: Option<VoiceConfigPatch>,
     pub provider_updates: Option<BTreeMap<ProviderKind, ProviderPatch>>,
 }
 
@@ -223,6 +238,8 @@ pub struct StartRunRequest {
     pub session_id: Option<String>,
     #[serde(default)]
     pub client_id: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentRef>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -348,6 +365,14 @@ pub fn build_router_with_options(state: DaemonState, opts: DaemonRouterOptions) 
     let auth = opts.auth.clone();
     let network = Arc::new(RwLock::new((opts.network.clone(), Instant::now())));
     let presence = Arc::new(PresenceRegistry::new());
+    let v2_state = V2State {
+        engine: state.engine.clone(),
+        presence: presence.clone(),
+        shutdown: state.shutdown.clone(),
+    };
+    if opts.serve_mode {
+        spawn_scheduler_loop(v2_state.clone());
+    }
     let ctx = RouterCtx {
         daemon: state,
         opts,
@@ -409,14 +434,17 @@ pub fn build_router_with_options(state: DaemonState, opts: DaemonRouterOptions) 
         .route("/memory", get(list_or_search_memory))
         .route("/memory/{id}", delete(delete_memory))
         .route("/memory/clear", post(clear_memory))
-        .layer(middleware::from_fn_with_state(auth, require_auth));
+        .layer(middleware::from_fn_with_state(auth.clone(), require_auth));
 
     let v1 = public_auth.merge(protected_v1);
+    let v2_protected = build_v2_routes(v2_state)
+        .layer(middleware::from_fn_with_state(auth, require_auth));
 
     Router::new()
         .nest("/v1", v1)
         .fallback(serve_static_fallback)
         .with_state(ctx)
+        .nest("/v1", v2_protected)
 }
 
 async fn serve_static_fallback(State(ctx): State<RouterCtx>, uri: Uri) -> Response {
@@ -778,6 +806,33 @@ async fn patch_config(
             .map(strip_windows_verbatim)
             .unwrap_or(expanded);
         cfg.workspace.roots = vec![clean];
+    }
+
+    if let Some(vp) = patch.voice {
+        if let Some(v) = vp.enabled {
+            cfg.voice.enabled = v;
+        }
+        if let Some(u) = vp.worker_url {
+            cfg.voice.worker_url = u.trim().to_string();
+        }
+        if let Some(b) = vp.stt_backend {
+            cfg.voice.stt_backend = b.trim().to_string();
+        }
+        if let Some(b) = vp.tts_backend {
+            cfg.voice.tts_backend = b.trim().to_string();
+        }
+        if let Some(v) = vp.tts_voice {
+            cfg.voice.tts_voice = v.trim().to_string();
+        }
+        if let Some(sp) = vp.tts_speed {
+            cfg.voice.tts_speed = sp.clamp(0.6, 1.8);
+        }
+        if let Some(ms) = vp.hands_free_silence_ms {
+            cfg.voice.hands_free_silence_ms = ms.clamp(400, 5_000);
+        }
+        if let Some(v) = vp.auto_speak {
+            cfg.voice.auto_speak = v;
+        }
     }
 
     if let Some(wp) = patch.web {
@@ -1270,6 +1325,7 @@ fn event_type_name(ev: &AgentEvent) -> &'static str {
         AgentEvent::ToolExecuting { .. } => "tool_executing",
         AgentEvent::ToolResult { .. } => "tool_result",
         AgentEvent::AskUser { .. } => "ask_user",
+        AgentEvent::ArtifactUpdated { .. } => "artifact_updated",
         AgentEvent::UserSteered { .. } => "user_steered",
         AgentEvent::UserNotification { .. } => "user_notification",
         AgentEvent::AgentMessage { .. } => "agent_message",
@@ -1373,7 +1429,7 @@ async fn start_run(
     let (_run_id, mut rx) = ctx
         .daemon
         .engine
-        .start_run_for_session(&sid, req.prompt, on_finish);
+        .start_run_for_session_with_options(&sid, req.prompt, req.attachments, false, on_finish);
 
     let sse_stream = stream! {
         while let Some(ev) = rx.recv().await {

@@ -1,4 +1,5 @@
 pub mod agents;
+pub mod artifacts;
 pub mod classifier;
 pub mod compactor;
 pub mod config;
@@ -6,11 +7,14 @@ pub mod context;
 pub mod hitl;
 pub mod memory;
 pub mod providers;
+pub mod scheduler;
 pub mod scratchpad;
 pub mod session;
 pub mod skills;
 pub mod tools;
 pub mod types;
+pub mod vision;
+pub mod voice;
 
 pub const DEFAULT_SYSTEM_PROMPT: &str = include_str!("../../../prompts/system.txt");
 pub const DEFAULT_LIGHT_SYSTEM_PROMPT: &str = include_str!("../../../prompts/system_light.txt");

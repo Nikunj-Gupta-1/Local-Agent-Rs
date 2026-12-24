@@ -174,6 +174,7 @@ export interface AppConfig {
   };
   web: WebConfig;
   skills: SkillsConfig;
+  voice?: VoiceConfig;
   providers: Record<ProviderKind, ProviderSettings>;
   server: {
     bind_host: string;
@@ -278,6 +279,96 @@ export interface PresenceSnapshot {
   local_lock: LocalLockConflict | null;
   local_lock_policy: LocalLockPolicy;
   local_lock_grace_secs: number;
+}
+
+export type AttachmentKind = 'image' | 'document' | 'text' | 'binary';
+
+export interface AttachmentRef {
+  id: string;
+  filename: string;
+  mime_type: string;
+  kind: AttachmentKind;
+  path: string;
+  size_bytes: number;
+}
+
+export interface ArtifactComment {
+  id: string;
+  quote: string;
+  comment: string;
+  created_at: string;
+  resolved?: boolean;
+}
+
+export interface ArtifactRecord {
+  id: string;
+  session_id: string;
+  title: string;
+  kind: string;
+  content: string;
+  version: number;
+  status: string;
+  comments: ArtifactComment[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ScheduleRecord {
+  id: string;
+  name: string;
+  prompt: string;
+  trigger_kind: 'cron' | 'once';
+  cron_expr: string;
+  run_at_utc?: string | null;
+  enabled: boolean;
+  workspace_root: string;
+  provider?: ProviderKind | null;
+  model?: string | null;
+  assistant_mode: AssistantMode;
+  web_enabled: boolean;
+  allow_writes: boolean;
+  reuse_session: boolean;
+  session_id?: string | null;
+  last_run_at?: string | null;
+  next_run_at?: string | null;
+  last_status: string;
+  last_summary: string;
+  run_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ScheduleRunRecord {
+  id: string;
+  schedule_id: string;
+  session_id: string;
+  started_at: string;
+  finished_at?: string | null;
+  status: string;
+  summary: string;
+}
+
+export interface VoiceConfig {
+  enabled: boolean;
+  worker_url: string;
+  stt_backend: string;
+  tts_backend: string;
+  tts_voice: string;
+  tts_speed: number;
+  hands_free_silence_ms: number;
+  auto_speak: boolean;
+}
+
+export interface VoiceStatus {
+  enabled: boolean;
+  worker_url: string;
+  worker_online: boolean;
+  stt_backend: string;
+  tts_backend: string;
+  tts_voice: string;
+  tts_speed: number;
+  available_voices: string[];
+  detail: string;
 }
 
 export interface Subtask {
@@ -503,7 +594,14 @@ export type AgentEvent =
     }
   | { type: 'tool_executing'; name: string; args: Record<string, unknown> }
   | { type: 'tool_result'; name: string; ok: boolean; result: Record<string, unknown> }
-  | { type: 'ask_user'; action_id: string; question: string }
+  | {
+      type: 'ask_user';
+      action_id: string;
+      question: string;
+      options?: string[];
+      multi_select?: boolean;
+    }
+  | { type: 'artifact_updated'; artifact: ArtifactRecord }
   | { type: 'user_steered'; message: string; timestamp: string }
   | { type: 'user_notification'; title: string; message: string }
   | { type: 'agent_message'; message: AgentBusMessage }
@@ -540,7 +638,13 @@ export type AgentEvent =
     };
 
 export type TimelineItem =
-  | { id: string; kind: 'user'; content: string; timestamp?: string }
+  | {
+      id: string;
+      kind: 'user';
+      content: string;
+      timestamp?: string;
+      attachments?: AttachmentRef[];
+    }
   | { id: string; kind: 'assistant'; content: string; streaming: boolean }
   | { id: string; kind: 'thinking'; content: string; streaming: boolean }
   | { id: string; kind: 'memory'; items: MemoryItem[] }
@@ -587,8 +691,15 @@ export type TimelineItem =
       kind: 'ask_user';
       actionId: string;
       question: string;
+      options?: string[];
+      multiSelect?: boolean;
       status: 'pending' | 'answered';
       answer?: string;
+    }
+  | {
+      id: string;
+      kind: 'artifact';
+      artifact: ArtifactRecord;
     }
   | {
       id: string;

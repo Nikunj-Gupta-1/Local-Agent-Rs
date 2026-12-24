@@ -70,6 +70,15 @@ impl OllamaProvider {
                     "role": role,
                     "content": msg.content,
                 });
+                if msg.role == Role::User && !msg.attachments.is_empty() {
+                    let imgs: Vec<String> = crate::vision::encode_message_images(&msg.attachments)
+                        .into_iter()
+                        .map(|e| e.base64_data)
+                        .collect();
+                    if !imgs.is_empty() {
+                        obj["images"] = json!(imgs);
+                    }
+                }
                 if !msg.tool_calls.is_empty() {
                     let tcs: Vec<Value> = msg
                         .tool_calls

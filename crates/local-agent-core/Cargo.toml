@@ -7,12 +7,15 @@ license.workspace = true
 [dependencies]
 async-stream.workspace = true
 async-trait.workspace = true
+base64.workspace = true
 chrono.workspace = true
 crc32fast.workspace = true
+cron.workspace = true
 flate2.workspace = true
 futures-util.workspace = true
 htmd.workspace = true
 ignore.workspace = true
+image.workspace = true
 pdf-extract.workspace = true
 quick-xml.workspace = true
 regex.workspace = true

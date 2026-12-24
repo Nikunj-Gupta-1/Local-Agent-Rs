@@ -22,9 +22,12 @@ import {
   FileDiff,
   BookOpen,
   Layers,
+  FileText,
+  Paperclip,
 } from 'lucide-react';
 import type { DiffPreview, HitlResponse, SubtaskStatus, TimelineItem } from '../types';
 import { MarkdownView } from './MarkdownView';
+import { SpeakMessageButton } from './VoiceBar';
 
 function SubtaskBadge({ status }: { status: SubtaskStatus }) {
   switch (status) {
@@ -110,7 +113,11 @@ export function DiffPreviewBlock({ diff }: { diff: DiffPreview }) {
 interface TimelineCardProps {
   item: TimelineItem;
   showThinking: boolean;
+  sessionId?: string;
   onRespondHitl: (actionId: string, response: HitlResponse) => Promise<void>;
+  onOpenArtifact?: (artifactId: string) => void;
+  onPromoteToArtifact?: (content: string) => void;
+  onSpeakText?: (text: string) => void;
 }
 
 function ThinkingCard({ content, streaming }: { content: string; streaming: boolean }) {
@@ -433,11 +440,20 @@ function AskUserCard({
   onRespond: (actionId: string, response: HitlResponse) => Promise<void>;
 }) {
   const [answer, setAnswer] = useState('');
+  const [selected, setSelected] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const options = item.options ?? [];
 
   async function submit(override?: string) {
-    const clean = (override ?? answer).trim();
+    const combined =
+      override ??
+      (selected.length > 0 && answer.trim()
+        ? `${selected.join(', ')} — ${answer.trim()}`
+        : selected.length > 0
+          ? selected.join(', ')
+          : answer.trim());
+    const clean = combined.trim();
     if (!clean) return;
     setBusy(true);
     setErr(null);
@@ -450,21 +466,57 @@ function AskUserCard({
     }
   }
 
+  function handleOptionClick(opt: string) {
+    if (!item.multiSelect) {
+      void submit(opt);
+      return;
+    }
+    setSelected((prev) =>
+      prev.includes(opt) ? prev.filter((x) => x !== opt) : [...prev, opt]
+    );
+  }
+
   return (
     <div className="rounded-2xl border border-sky-500/40 bg-sky-500/5 dark:bg-sky-950/20 p-4">
       <div className="flex items-center gap-2 text-sky-600 dark:text-sky-300 font-semibold text-xs sm:text-sm">
         <HelpCircle className="w-4 h-4 shrink-0" />
         <span>Agent Question</span>
+        {options.length > 0 && item.multiSelect && (
+          <span className="text-[11px] font-normal text-slate-500">(select one or more)</span>
+        )}
       </div>
       <div className="mt-2 text-sm text-slate-800 dark:text-slate-100 whitespace-pre-wrap leading-relaxed">
         {item.question}
       </div>
 
       {item.status === 'pending' ? (
-        <div className="mt-3 space-y-2">
+        <div className="mt-3 space-y-2.5">
           {err && (
             <div className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-lg px-2.5 py-1.5">
               {err}
+            </div>
+          )}
+          {options.length > 0 && (
+            <div className="flex flex-wrap gap-2">
+              {options.map((opt) => {
+                const active = selected.includes(opt);
+                return (
+                  <button
+                    key={opt}
+                    type="button"
+                    disabled={busy}
+                    onClick={() => handleOptionClick(opt)}
+                    className={`px-3 py-2 rounded-xl border text-xs font-medium transition cursor-pointer ${
+                      active
+                        ? 'border-sky-500 bg-sky-600 text-white'
+                        : 'border-sky-500/35 bg-white dark:bg-slate-900 hover:bg-sky-500/15 text-slate-800 dark:text-slate-100'
+                    }`}
+                  >
+                    {item.multiSelect && (active ? '✓ ' : '○ ')}
+                    {opt}
+                  </button>
+                );
+              })}
             </div>
           )}
           <div className="flex flex-col sm:flex-row gap-2">
@@ -474,7 +526,11 @@ function AskUserCard({
               onKeyDown={(e) => {
                 if (e.key === 'Enter') submit();
               }}
-              placeholder="Type your answer (or confirm / add corrections)..."
+              placeholder={
+                options.length > 0
+                  ? 'Or type a custom answer / extra details...'
+                  : 'Type your answer (or confirm / add corrections)...'
+              }
               className="flex-1 px-3 py-2.5 rounded-xl bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-sky-500/50"
             />
             <button
@@ -490,7 +546,7 @@ function AskUserCard({
             </button>
             <button
               type="button"
-              disabled={busy || !answer.trim()}
+              disabled={busy || (!answer.trim() && selected.length === 0)}
               onClick={() => submit()}
               className="min-h-11 px-4 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
             >
@@ -592,13 +648,43 @@ function CapabilitiesRoutedCard({
   );
 }
 
-export function TimelineCard({ item, showThinking, onRespondHitl }: TimelineCardProps) {
+export function TimelineCard({
+  item,
+  showThinking,
+  sessionId,
+  onRespondHitl,
+  onOpenArtifact,
+  onPromoteToArtifact,
+  onSpeakText,
+}: TimelineCardProps) {
   switch (item.kind) {
     case 'user':
       return (
         <div className="flex justify-end">
-          <div className="max-w-[90%] sm:max-w-[78%] rounded-2xl rounded-br-md bg-indigo-600 text-white px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap shadow-sm break-words">
-            {item.content}
+          <div className="max-w-[90%] sm:max-w-[78%] rounded-2xl rounded-br-md bg-indigo-600 text-white px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap shadow-sm break-words space-y-2">
+            {item.attachments && item.attachments.length > 0 && (
+              <div className="flex flex-wrap gap-1.5">
+                {item.attachments.map((att) =>
+                  att.kind === 'image' && sessionId ? (
+                    <img
+                      key={att.id}
+                      src={`/v1/sessions/${encodeURIComponent(sessionId)}/uploads/${encodeURIComponent(att.id)}`}
+                      alt={att.filename}
+                      className="max-h-36 rounded-lg border border-white/25 object-cover"
+                    />
+                  ) : (
+                    <span
+                      key={att.id}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/15 text-[11px]"
+                    >
+                      <Paperclip className="w-3 h-3" />
+                      <span className="truncate max-w-44">{att.filename}</span>
+                    </span>
+                  )
+                )}
+              </div>
+            )}
+            <div>{item.content}</div>
           </div>
         </div>
       );
@@ -607,10 +693,54 @@ export function TimelineCard({ item, showThinking, onRespondHitl }: TimelineCard
       return (
         <div className="rounded-2xl border border-slate-200/80 dark:border-slate-800/80 bg-white dark:bg-slate-900/75 px-4 py-3.5 shadow-xs">
           <MarkdownView content={item.content} />
-          {item.streaming && (
+          {item.streaming ? (
             <span className="inline-block w-2 h-4 ml-1 bg-indigo-400 animate-pulse align-middle rounded-xs" />
+          ) : (
+            item.content.trim().length > 0 && (
+              <div className="mt-2 pt-2 border-t border-slate-100 dark:border-slate-800/70 flex items-center justify-end gap-1.5">
+                {onSpeakText && <SpeakMessageButton text={item.content} onSpeak={onSpeakText} />}
+                {onPromoteToArtifact && item.content.length >= 240 && (
+                  <button
+                    type="button"
+                    onClick={() => onPromoteToArtifact(item.content)}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-slate-400 hover:text-indigo-500 hover:bg-indigo-500/10 transition cursor-pointer"
+                    title="Open this message as a commentable Artifact"
+                  >
+                    <FileText className="w-3.5 h-3.5" />
+                    <span>Open as Artifact</span>
+                  </button>
+                )}
+              </div>
+            )
           )}
         </div>
+      );
+
+    case 'artifact':
+      return (
+        <button
+          type="button"
+          onClick={() => onOpenArtifact?.(item.artifact.id)}
+          className="w-full text-left rounded-2xl border border-indigo-500/35 bg-indigo-500/5 hover:bg-indigo-500/10 dark:bg-indigo-950/25 px-4 py-3 flex items-center justify-between gap-3 transition cursor-pointer"
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-indigo-600/15 text-indigo-600 dark:text-indigo-300 flex items-center justify-center shrink-0">
+              <FileText className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                {item.artifact.title}
+              </div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                Artifact v{item.artifact.version} · {item.artifact.kind} · Click to inspect &amp;
+                leave inline comments
+              </div>
+            </div>
+          </div>
+          <span className="px-2.5 py-1 rounded-lg bg-indigo-600 text-white text-xs font-medium shrink-0">
+            Open
+          </span>
+        </button>
       );
 
     case 'thinking':

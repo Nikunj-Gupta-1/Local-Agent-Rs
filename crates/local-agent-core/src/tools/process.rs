@@ -1,10 +1,11 @@
 use crate::tools::guard::{guard_path, strip_windows_verbatim};
-use crate::tools::shell::{check_blocked, kill_process_tree, spawn_shell_command_with_kind};
+use crate::tools::shell::{check_blocked, kill_process_tree, spawn_shell_command_interactive};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::ChildStdin;
 use uuid::Uuid;
 
 const MAX_RING_BYTES: usize = 128 * 1024;
@@ -14,6 +15,7 @@ struct ManagedProcess {
     cmd: String,
     cwd: String,
     pid: Option<u32>,
+    stdin: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
     output: Arc<Mutex<Vec<u8>>>,
     exit_code: Arc<Mutex<Option<i32>>>,
 }
@@ -108,12 +110,13 @@ impl ProcessRegistry {
             }
         }
 
-        let mut child = match spawn_shell_command_with_kind(cmd, &target_cwd, shell_kind) {
+        let mut child = match spawn_shell_command_interactive(cmd, &target_cwd, shell_kind) {
             Ok(c) => c,
             Err(err) => return json!({"ok": false, "error": err.to_string()}),
         };
 
         let pid = child.id();
+        let stdin = Arc::new(tokio::sync::Mutex::new(child.stdin.take()));
         let output = Arc::new(Mutex::new(Vec::new()));
         let exit_code = Arc::new(Mutex::new(None));
         spawn_reader(child.stdout.take(), output.clone());
@@ -139,6 +142,7 @@ impl ProcessRegistry {
                     cmd: cmd.to_string(),
                     cwd: target_cwd.to_string_lossy().to_string(),
                     pid,
+                    stdin,
                     output: output.clone(),
                     exit_code: exit_code.clone(),
                 },
@@ -199,6 +203,108 @@ impl ProcessRegistry {
             "exit_code": code,
             "output": tail,
             "truncated": total > cap,
+        })
+    }
+
+    pub async fn send_input(
+        &self,
+        process_id: &str,
+        input: &str,
+        append_newline: bool,
+        close_stdin: bool,
+    ) -> Value {
+        let (stdin_arc, output_arc, exit_arc) = {
+            let map = self.procs.lock().expect("process registry lock");
+            let Some(proc) = map.get(process_id.trim()) else {
+                let known: Vec<&String> = map.keys().collect();
+                return json!({
+                    "ok": false,
+                    "error": format!("Unknown process_id '{process_id}'"),
+                    "known_processes": known,
+                });
+            };
+            (proc.stdin.clone(), proc.output.clone(), proc.exit_code.clone())
+        };
+
+        if let Some(code) = exit_arc.lock().ok().and_then(|g| *g) {
+            return json!({
+                "ok": false,
+                "process_id": process_id,
+                "running": false,
+                "exit_code": code,
+                "error": format!("Process already exited with code {code}."),
+            });
+        }
+
+        let prev_len = output_arc.lock().map(|g| g.len()).unwrap_or(0);
+        {
+            let mut guard = stdin_arc.lock().await;
+            let Some(writer) = guard.as_mut() else {
+                return json!({
+                    "ok": false,
+                    "process_id": process_id,
+                    "error": "Process stdin is already closed.",
+                });
+            };
+            let payload = if append_newline && !input.ends_with('\n') {
+                format!("{input}\n")
+            } else {
+                input.to_string()
+            };
+            if let Err(err) = writer.write_all(payload.as_bytes()).await {
+                return json!({"ok": false, "process_id": process_id, "error": format!("Failed writing stdin: {err}")});
+            }
+            if let Err(err) = writer.flush().await {
+                return json!({"ok": false, "process_id": process_id, "error": format!("Failed flushing stdin: {err}")});
+            }
+            if close_stdin {
+                *guard = None;
+            }
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        let recent_output = {
+            let g = output_arc.lock().expect("ring lock");
+            let slice = if g.len() > prev_len { &g[prev_len..] } else { &g[..] };
+            let s = String::from_utf8_lossy(slice).into_owned();
+            let len = s.chars().count();
+            if len > 4_000 {
+                s.chars().skip(len - 4_000).collect()
+            } else {
+                s
+            }
+        };
+        let code = exit_arc.lock().ok().and_then(|g| *g);
+        json!({
+            "ok": true,
+            "process_id": process_id,
+            "running": code.is_none(),
+            "exit_code": code,
+            "stdin_closed": close_stdin,
+            "recent_output": recent_output,
+        })
+    }
+
+    pub fn list_processes(&self) -> Value {
+        let map = self.procs.lock().expect("process registry lock");
+        let items: Vec<Value> = map
+            .iter()
+            .map(|(id, proc)| {
+                let code = proc.exit_code.lock().ok().and_then(|g| *g);
+                json!({
+                    "process_id": id,
+                    "cmd": proc.cmd,
+                    "cwd": proc.cwd,
+                    "pid": proc.pid,
+                    "running": code.is_none(),
+                    "exit_code": code,
+                })
+            })
+            .collect();
+        json!({
+            "ok": true,
+            "count": items.len(),
+            "processes": items,
         })
     }
 
@@ -269,5 +375,22 @@ mod tests {
         let stopped = reg.stop_process(&pid);
         assert_eq!(stopped["ok"], true);
         assert_eq!(stopped["stopped"], true);
+
+        // Interactive stdin test
+        #[cfg(windows)]
+        let echo_cmd = "$line = [Console]::In.ReadLine(); Write-Output \"GOT:$line\"";
+        #[cfg(not(windows))]
+        let echo_cmd = "read line; echo \"GOT:$line\"";
+        let started2 = reg
+            .start_process(echo_cmd, None, None, td.path(), &roots, &[])
+            .await;
+        assert_eq!(started2["ok"], true);
+        let pid2 = started2["process_id"].as_str().unwrap().to_string();
+        let sent = reg.send_input(&pid2, "hello-stdin", true, true).await;
+        assert_eq!(sent["ok"], true);
+        assert!(sent["recent_output"].as_str().unwrap_or("").contains("GOT:hello-stdin"));
+        let listed = reg.list_processes();
+        assert_eq!(listed["ok"], true);
+        assert_eq!(listed["count"], 1);
     }
 }

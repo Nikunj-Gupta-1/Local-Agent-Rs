@@ -374,7 +374,20 @@ export function applyAgentEvent(prev: TimelineItem[], ev: AgentEvent): TimelineI
           kind: 'ask_user',
           actionId: ev.action_id,
           question: ev.question,
+          options: ev.options ?? [],
+          multiSelect: Boolean(ev.multi_select),
           status: 'pending',
+        },
+      ];
+    }
+
+    case 'artifact_updated': {
+      return [
+        ...sealOpenBlocks(prev),
+        {
+          id: nextTimelineId('artifact'),
+          kind: 'artifact',
+          artifact: ev.artifact,
         },
       ];
     }

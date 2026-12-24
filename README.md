@@ -1,68 +1,61 @@
-# Local-Agent-Rs (v1.6)
+# Local-Agent-Rs (v2.0)
 
-> A **high-performance Rust + React/TypeScript general-purpose AI assistant & Tailscale remote workspace** — evolving from an AI-assisted port of Python [`local-agent`](https://github.com/Nikunj-Gupta-1/local-agent) into a single-binary, KV-cache-friendly, multi-device personal assistant with **Light & Deep Assistant modes**, a **Deep Mode Capability Router** (dynamic skill + tool-group selection with optional Helper Model), **33 guarded workspace/document/process/web/skill tools**, **rolling working memory**, **efficient two-stage web search**, **local `SKILL.md` skills + `run_skill_script`**, and **per-session multi-device isolation**.
+> A **high-performance Rust + React/TypeScript general-purpose AI assistant & Tailscale remote workspace** — single-binary, KV-cache-friendly, multimodal, voice-enabled, and 24/7 automation-ready. Features **Light & Deep Assistant modes**, a **Deep Mode Capability Router**, **28 consolidated multi-mode tools** (with universal document/image reading), **streaming unlimited-size uploads & Multimodal Vision**, **commentable Markdown Artifacts & interactive diagrams/HTML widgets**, **24/7 GPU-polite Scheduled Automations**, **100% local CPU Neural Voice (Whisper + Kokoro-82M)** playable from your phone over Tailscale HTTPS, **rolling working memory**, **two-stage web search**, and **per-session multi-device isolation**.
 
-`Local-Agent-Rs` turns a Windows 11 PC (or macOS/Linux host) running local models (**Magnitude**, **LM Studio**, **Ollama**) and/or cloud models (**Google Gemini**, **OpenRouter**) into an authenticated multi-agent assistant for **long-form writing, web research, document analysis, planning, automation, and coding** — accessible from your laptop, iPhone, or browser over **Tailscale**, as well as in the terminal via CLI.
-
----
-
-## What's New in v1.6
-
-1. **Deep Mode Capability Router (`agents/router.rs`) & Helper Model**
-   - Automatically inspects your request, prior conversation history, rolling summary, and active pins before planning and after subtask compaction — dynamically toggling relevant skills and optional tool groups (`documents`, `processes`, `api_and_diff`, `clipboard`, `web`) with full UI sync (`Router`, `Pinned ON`, `Pinned OFF`).
-   - Supports an optional lightweight **Helper Model** (e.g., a fast 1.7B local model alongside a large 35B main model) for Capability Routing and post-subtask compaction, cutting Deep Mode turn latency dramatically without compromising main reasoning quality.
-   - Light Mode stays fast and predictable: Router is bypassed and only built-in starter skills are enabled by default unless you explicitly toggle others.
-2. **Expanded Toolbelt (33 Guarded Tools)**
-   - **Precision File & Editing:** `read_file` with optional `line_numbers: true` + `start_line`/`end_line`, `get_line_numbers`, `edit_file` (exact search-and-replace with uniqueness check & HITL diff preview), `edit_file_lines`, `write_file` (with automatic newline-boundary protection on `append=true`), `move_file`, `copy_file`, `delete_file`, `make_dir`, `glob_files`, `stat_file`.
-   - **Native Documents, Network & Diff:** Pure-Rust `read_document` (`.pdf`, `.docx`, `.xlsx`, `.csv`, `.tsv`), `download_file`, `http_request` (with metadata-host blocking), `diff_files`, and OS-native `clipboard_read` / `clipboard_write` (PowerShell UTF-8 on Windows, `pbpaste`/`pbcopy` on macOS).
-   - **Multi-Shell & Background Processes:** `run_command` with optional `shell` selector (`powershell`, `cmd`, `wsl` on Windows; `zsh`/`bash`/`sh` on macOS/Linux) plus `start_process`, `read_process_output`, and `stop_process` with session-scoped auto-cleanup.
-   - **Self-Inspection & Skill Execution:** `read_scratchpad`, `read_history`, and HITL-gated `run_skill_script` (executes `.py`, `.js`, `.ts`, `.ps1`, `.cmd`, `.sh` strictly confined inside `<skill_dir>/scripts/`).
-   - **Built-in `windows-terminal` Skill + 5 Curated Skill Packs:** Ships with 5 built-in starter skills (`windows-terminal`, `long-form-writer`, `deep-researcher`, `document-analyst`, `skill-creator`) and one-click curated pack imports (`anthropics/skills`, `obra/superpowers`, `AshExplained/roblox-skills`, `gamedev-skills/awesome-gamedev-agent-skills`, `addyosmani/agent-skills`).
-3. **Full Session Replay, Steering, `ask_user` & Hardened Multi-Turn Critic (`v1.6.1`–`v1.6.2`)**
-   - **Rich Session Timeline Replay (`timeline_json`):** Switching sessions or refreshing restores full chronological thinking blocks, tool calls, diffs, Critic verdicts, and answers — not just the last message.
-   - **Mid-Loop Steering & Smart `"Continue"`:** Redirecting mid-run injects your feedback immediately into the active tool loop and Critic evaluation. Typing `"continue"` on a paused Deep Mode session pauses with an `ask_user` confirmation showing its understanding and remaining subtasks so you can approve or tweak before resuming.
-   - **Accurate Critic Context & Endurance:** Critic sees full multi-turn conversation history, user steers, `ask_user` answers, and up to 12k chars of the assistant's actual deliverable without false rejections. Verified across 32 interactive scenarios (`LFM3-1.7B` & `Gemma4-E4B`) plus a ~3-hour `Qwen4-35B-A3B` endurance audit (60–73 min continuous Deep Mode runs at ~25 MB daemon RSS).
+`Local-Agent-Rs` turns a Windows 11 PC (or macOS/Linux host) running local models (**Magnitude**, **LM Studio**, **Ollama**) and/or cloud models (**Google Gemini**, **OpenRouter**) into an authenticated multi-agent personal assistant for **long-form writing, web research, document & image analysis, planning, recurring automations, voice conversation, and coding** — accessible from your laptop, phone, or browser over **Tailscale**, as well as in the terminal via CLI.
 
 ---
 
-## Core Architecture Highlights (v1.5 → v1.6)
+## What's New in v2.0
 
-1. **Two General-Purpose Assistant Modes (Replacing Auto-Classification & Coding Lock-In)**
-   - **Light Assistant Mode:** Minimal general-purpose tool-aware system prompt (`prompts/system_light.txt`), direct AI access + workspace/web/skill tools, and an **optional Critic toggle** (OFF by default; when toggled ON, retries until Critic is satisfied or you click Stop).
-   - **Deep Assistant Mode:** Full general-purpose planning DAG (`PlannerAgent`), **Critic auto-enabled**, and a **pure unbounded `Executor ↔ Critic` retry loop** (no artificial retry cap; retries with Critic feedback until satisfied or manually stopped; only replans if Critic explicitly sets `needs_replan: true` or you redirect).
-2. **Context Engineering Overhaul (KV-Cache Friendly + Rolling Working Memory)**
-   - **100% Static Prefix:** `System` prompt + workspace roots + static enabled skills catalog never mutate mid-session, keeping local GPU KV-cache hit rates high.
-   - **Tail `<working_memory>` Injection:** Compact structured memory (`Pinned Facts`, `Rolling Summary`, replaceable `Continuity Ledger`, `Plan Progress`, `Files`, `Discoveries`, `Evidence`) injected right before the active turn/subtask.
-   - **Hybrid Sliding Window + Post-Turn/Subtask Compaction (`ContextCompactor`):** Automatically updates the rolling summary, continuity ledger, and append-only pinned facts after every Deep subtask and substantial/tool-using Light turn, persisted per session in `sessions.db` and `<data_dir>/scratchpads/<session_id>.md`.
-   - **Reversible Observation Masking:** Large stale tool outputs offload to `<data_dir>/observations/<session_id>/obs_*.txt` with an `artifact_path` pointer readable on demand via `read_file_lines`.
-   - **Long-Form Writing Reliability:** Upgraded output budgets (`Low 4k / Normal 8k / High 16k` + Settings override), true `finish_reason` detection (`length`/`MAX_TOKENS`), automatic continuation on length truncation (up to 3×), and `words_written` / `total_file_words` / `word_count` telemetry so 3,000+ word chapters never silently truncate or turn into stubs.
-3. **Efficient Two-Stage Internet Search (Zero Extra Accounts)**
-   - **Stage 1 (`web_search`):** Fast, token-light pre-indexed snippets across 3 backends:
-     - **DuckDuckGo** (100% free default with Lite fallback)
-     - **SearXNG / RustXNG** (self-hosted local metasearch URL)
-     - **Gemini Google Search Grounding** (reuses your existing saved Google Gemini API key)
-   - **Stage 2 (`fetch_url(url, focus_query?)`):** Pure-Rust local HTML-to-Markdown (`scraper` + `htmd`), query-focused paragraph filtering, disk offloading for large pages, and **DNS-pinned, redirect-hop-safe SSRF protection** blocking loopback/private/link-local/NAT64/rebinding attacks.
-4. **Local Agent Skills (`agentskills.io` `SKILL.md` Standard + Multi-Skill GitHub Importer)**
-   - Discovers global (`<data_dir>/skills/`) and project-local (`<workspace>/.skills/`) skills with **3-stage progressive disclosure**: capped 1-line startup catalog → on-demand `load_skill` / `search_skills` / `/skill <name>` → `references/` & HITL-gated `scripts/`.
-   - Ships with 4 built-in starter skills (`long-form-writer`, `deep-researcher`, `document-analyst`, `skill-creator`) and a pure-Rust GitHub tarball importer (`flate2` + `tar`) supporting single skills and large multi-skill packs (live-verified on `anthropics/skills` and `obra/superpowers`).
-5. **Multi-Device Presence, Per-Session Isolation & Local GPU Lock**
-   - **Per-Session Isolation:** Every chat session keeps its own workspace root, provider/model, assistant mode, Critic/Web toggles, history, scratchpad, HITL gate, and active run — so switching folders or models on one device never disrupts another device.
-   - **Cloud Concurrency + Local GPU Protection:** Cloud providers (**Gemini**, **OpenRouter**) run concurrently across sessions. Local providers (**Ollama**, **LM Studio**, **Magnitude**) share one `LocalGpuLock` (`ActiveRunWithGrace` 120s default or optional `StrictTabLock`), returning a friendly **HTTP `409 Conflict`** modal with one-click **[Switch this chat to Google Gemini (Cloud)]**, **[Switch to OpenRouter]**, **[Wait / Retry]**, or **[Force Release Lock]**.
-   - **Reconnectable Streams & Presence Panel:** Refreshing a tab or unlocking your phone automatically reattaches to running sessions (`GET /v1/sessions/{id}/events`) without losing tokens or HITL approval cards. The **Active Devices & Local Model Lock** panel shows every connected device/session with per-session **Stop**, **Release Lock**, and **Force Stop Local Agent**.
+1. **Consolidated 28-Tool Architecture (Reduced Model Tool Confusion)**
+   - Merged overlapping file, process, document, and clipboard tools from 35 → **28 unified multi-mode tools** (while keeping silent backward-compatible dispatcher aliases for older prompts/skills):
+     - **Universal `read_file`:** One tool for everything — text/code with optional `line_numbers: true` + `start_line`/`end_line`, **PDF** (`page_start`/`page_end` pagination), **PowerPoint `.pptx`** (slides + speaker notes), **Word `.docx`**, **Excel `.xlsx`**, **`.csv`/`.tsv`**, **LibreOffice `.odt`/`.ods`/`.odp`**, **`.epub`**, **`.rtf`**, and **images** (loaded directly into Vision). Zero external LibreOffice/Python dependencies — pure Rust on Windows, macOS, and Linux.
+     - **Unified `edit_file`:** Supports exact search-and-replace, atomic multi-hunk `edits: [...]` (1 HITL diff approval instead of N), and line-range edits.
+     - **Unified `manage_process`:** `action: start | read | send_input | stop | list` with interactive stdin piping and session-scoped auto-cleanup.
+     - **Unified `manage_files` (`move | copy | delete | mkdir`)** and **`clipboard` (`read | write`)**.
+     - **New `manage_artifact`** & **`manage_schedule`** tools.
+2. **Unlimited-Size Streaming Uploads & Multimodal Vision Across All 5 Providers**
+   - Upload any file size (PDFs, PowerPoints, datasets, logs, archives, screenshots, phone photos) via drag-and-drop, paperclip picker, or clipboard paste (`Ctrl+V`).
+   - Files stream straight to `<data_dir>/uploads/<session_id>/` using ~64 KB RAM regardless of file size (no artificial 30 MB cap), with optional 1-click **"Copy to Workspace"** and automatic cleanup when a session is deleted.
+   - Images are automatically attached to model turns across **Magnitude**, **LM Studio/OpenAI-Compat**, **Ollama**, **OpenRouter**, and **Google Gemini** (auto-downscaled copy `<= 1600px` for API payloads; original preserved; automatic text-only retry fallback if the selected local model lacks a Vision projector).
+3. **Interactive Artifacts, Inline Comment Review, Multi-Choice `ask_user`, Mermaid & Sandboxed Widgets**
+   - **Commentable Markdown Artifacts:** Structured reports, plans, and chapters appear as inline cards and open on-demand from the header **Artifacts** button (never forced auto-open). Highlight text on desktop or tap paragraphs on mobile to attach inline comments, then click **Submit Review** or **Approve** to feed structured feedback straight back to the agent.
+   - **Structured Multi-Choice `ask_user`:** Agents can present clickable option buttons (single- or multi-select) plus custom reply input.
+   - **Rich Visuals:** Native **Mermaid** diagrams (` ```mermaid `) and strictly sandboxed interactive HTML/SVG/Chart widgets (` ```html-widget `, rendered inside `<iframe sandbox="allow-scripts">` with zero access to cookies, DOM, or API tokens).
+4. **24/7 GPU-Polite Scheduled Automations (Cron & One-Shot Timers)**
+   - Create recurring cron jobs (e.g., daily morning news/research briefings, periodic checks) or one-shot reminders via the **Schedules** UI modal or the agent's `manage_schedule` tool (`SQLite` persisted in `schedules` / `schedule_runs`, 15-second background scheduler loop).
+   - **Read-Only by Default:** Unattended runs auto-allow read-only tools (web search, file/document reads, artifacts) without hanging on HITL prompts; file writes and shell commands are blocked unless you explicitly opt into **Allow writes** on that schedule.
+   - **GPU-Polite:** Local-model scheduled runs automatically defer if you are actively using `LocalGpuLock` and execute once the GPU is free; cloud schedules run immediately.
+5. **Native CPU-Only Local Neural Voice (`faster-whisper` + `Kokoro-82M`) + Remote Phone Voice**
+   - Runs **100% natively on CPU** on Windows 11 and macOS (zero WSL2, zero Docker, **0 MB GPU VRAM** so your GPU stays 100% dedicated to local LLMs; ~300–550 MB RAM).
+   - **Windowless Auto-Supervision:** `local-agent-service.exe` automatically spawns and stops the local voice worker (`http://127.0.0.1:8178`) cleanly alongside the daemon.
+   - **Phone & Desktop Live Voice:** Tap **Mic** (Tap-to-Talk) or **Voice** (continuous Hands-Free mode with auto-send on silence, live mic level bar, **Interrupt**, and auto-resume after speaking). Audio plays directly through a pre-unlocked Web Audio `AudioContext` (works reliably on iOS Safari, Android Chrome, macOS, and Windows) with a serialized 1-ahead Kokoro prefetch pipeline so replies sound smooth, stay low-RAM, and never switch voices mid-reply.
+   - **Tailscale HTTPS Support:** Works remotely from your phone over `tailscale serve --bg 7860` (`https://<your-host>.<your-tailnet>.ts.net`) — see [`VOICE_SETUP.md`](VOICE_SETUP.md).
 
 ---
 
-## Why v1.5 Is Designed This Way (Design Rationale)
+## Previous Milestones (v1.5 → v1.6)
+
+- **Light & Deep General-Purpose Modes:** Light Mode (minimal prompt + direct tools + optional Critic) and Deep Mode (full planning DAG + auto-enabled Critic + unbounded `Executor ↔ Critic` retry loop until satisfied or manually stopped).
+- **Deep Mode Capability Router (`agents/router.rs`) & Helper Model:** Dynamically enables relevant skills and tool groups per turn and after compaction, with optional lightweight Helper Model for fast routing & compaction.
+- **KV-Cache-Friendly Context Engineering:** 100% static system prefix + tail `<working_memory>` (`Pinned Facts`, `Rolling Summary`, replaceable `Continuity Ledger`, `Plan Progress`, `Files`, `Discoveries`, `Evidence`), post-turn/subtask `ContextCompactor`, reversible disk-offload observation masking, `finish_reason == "length"` auto-continuation, and `words_written` / `word_count` telemetry.
+- **Two-Stage Internet Search:** Fast snippets (`DuckDuckGo`, self-hosted `SearXNG`, or `Gemini Google Search Grounding`) + pure-Rust local `fetch_url` HTML-to-Markdown with query-focused filtering and DNS-pinned, redirect-hop-safe SSRF protection.
+- **Local `SKILL.md` Skills + `run_skill_script`:** 3-stage progressive disclosure, 5 built-in starter skills (`windows-terminal`, `long-form-writer`, `deep-researcher`, `document-analyst`, `skill-creator`), curated packs, and pure-Rust GitHub tarball importer.
+- **Multi-Device Presence, Per-Session Isolation & `LocalGpuLock`:** Every session isolates its workspace root, provider/model, mode, toggles, timeline replay (`timeline_json`), scratchpad, uploads, artifacts, and HITL gate. Cloud providers run concurrently; local models share `LocalGpuLock` with friendly HTTP `409` cloud-switch controls and reconnectable SSE streams.
+
+---
+
+## Design Rationale (Why v2.0 Is Built This Way)
 
 | Design Choice | Reasoning / Problem Solved |
 |---|---|
-| **2 General-Purpose Modes (`Light` / `Deep`) instead of coding-focused auto-routing** | Local models rarely match frontier cloud models on massive multi-repo software engineering, and brittle intent classifiers often misrouted creative writing or research prompts. Explicit `Light` (fast direct + optional Critic) and `Deep` (full planning + always-on Critic) modes put you in control for *any* task — writing, research, analysis, planning, or code. |
-| **Unbounded `Executor ↔ Critic` retries in Deep Mode (no `.min(2)` cap, no auto-replan)** | In v1.0, hard-capped 2 retries and automatic replanning gave up prematurely when a local model wrote a placeholder or fell short of a 3,000-word target. In v1.5, Deep Mode keeps iterating with exact Critic feedback (e.g., actual `word_count` from `stat_file`) until the deliverable is genuinely complete or you manually click Stop. |
-| **Static System Prefix + Tail `<working_memory>` + Rolling Summary + Continuity Ledger** | Mutating the top system prompt on every turn invalidates local GPU KV-cache (forcing slow full prefill). Keeping the prefix 100% static while injecting compact `Pinned Facts`, `Rolling Summary`, and a replaceable `Continuity Ledger` at the tail preserves KV-cache speed *and* prevents multi-chapter/long-session amnesia without re-sending entire prior chapters. |
-| **Reversible Disk-Offload Observation Masking** | Permanently truncating old tool outputs caused models to re-read files repeatedly or forget exact facts. Offloading bulky observations to `<data_dir>/observations/<session_id>/` keeps active context lean while letting the agent recover exact lines via `read_file_lines` whenever needed. |
-| **Two-Stage Web Search (DDG / SearXNG / Gemini Grounding + Pure-Rust `fetch_url`)** | Frontier agents avoid raw full-page scraping because raw HTML floods small context windows with boilerplate. Fetching compact search snippets first and locally converting only chosen URLs into query-filtered Markdown achieves comparable token efficiency with **zero extra third-party API accounts** (no Tavily/Brave/Jina required). |
-| **3-Stage Progressive Disclosure for `SKILL.md`** | Importing 20–35 community skills from GitHub (`anthropics/skills`, `obra/superpowers`) would blow past a local model's context window if loaded eagerly. Putting only capped 1-line descriptions in the static catalog (and auto-disabling extras beyond 5 on bulk import) keeps startup overhead under ~600 tokens while full playbooks load on demand. |
-| **Per-Session Workspace/Model Isolation + `LocalGpuLock` with 120s Grace Window** | Multiple family devices sharing one host previously stomped on each other's folder, model, and running stream, or OOM'd local VRAM by launching two local runs at once. Per-session overrides isolate every tab/device, while `ActiveRunWithGrace` lets a user finish a multi-turn local conversation comfortably without permanently stranding the GPU if they walk away. |
+| **28 Consolidated Multi-Mode Tools instead of 35+ single-purpose tools** | Local models degrade in tool-calling accuracy when presented with overlapping tools (`read_file` vs `read_document`, `edit_file` vs `edit_file_lines`, 4 separate process tools). Consolidating related capabilities under unified schemas (`read_file`, `edit_file`, `manage_process`, `manage_files`, `clipboard`) reduces schema tokens and improves first-try tool selection while silent aliases keep old skills working. |
+| **Streaming Unlimited-Size Uploads + Paginated `read_file`** | Small fixed upload caps (e.g., 30 MB) arbitrarily block local logs, large PDFs, and media on your own machine. Streaming directly to disk keeps daemon RAM ~64 KB per upload, while paginated `read_file` (`start_line`/`end_line`, `page_start`/`page_end`, `start_char`/`max_chars`) ensures large files never blow up model context. |
+| **Native CPU-Only Voice (`faster-whisper` + `Kokoro-82M`) instead of WSL2 or GPU TTS** | Keeping voice on CPU leaves 100% of GPU VRAM free for local LLMs (especially on 4–12 GB GPUs) and avoids WSL2 networking/RAM overhead. Serializing ONNX/Whisper inference with a 1-ahead frontend prefetch prevents multi-thread RAM spikes (keeping worker RAM ~300–550 MB instead of 3+ GB) and ensures consistent voice playback from first sentence to last. |
+| **Web Audio `AudioContext` Pre-Unlock + Tailscale Serve HTTPS** | Mobile browsers block microphone capture on plain `http://` and block async `new Audio().play()` after long LLM generation waits. Pre-unlocking `AudioContext` synchronously inside the user's tap/click + using `tailscale serve --bg 7860` makes hands-free voice work reliably on iOS Safari and Android Chrome with zero port-forwarding. |
+| **Read-Only Default & GPU-Polite Scheduler** | Unattended cron jobs should never silently modify files or OOM an active interactive local LLM chat. Defaulting schedules to read-only (with per-job opt-in for writes) and deferring local cron runs when `LocalGpuLock` is busy makes 24/7 automation safe on a personal PC. |
+| **Sandboxed `<iframe sandbox="allow-scripts">` for HTML Widgets** | Allowing models to render interactive charts, calculators, and mini-visualizations directly in chat is hugely useful, while strict opaque-origin sandboxing (no `allow-same-origin`) guarantees generated HTML/JS can never access session cookies, localStorage, or daemon APIs. |
 
 ---
 
@@ -71,45 +64,38 @@
 ```text
 crates/
 ├── local-agent-core/     # Config (TOML), KV-cache context budgeting & disk-offload masking,
-│                         # ContextCompactor (rolling summary + continuity ledger + pinned facts),
-│                         # ScratchpadManager, 33 workspace/document/process/web/skill tools,
-│                         # CapabilityRouter (Deep Mode skill & tool-group router + Helper Model),
-│                         # SkillRegistry (SKILL.md + curated packs + pure-Rust GitHub tarball importer),
-│                         # 5 strict-UTF-8 streaming providers, SQLite FTS5 + vector RAG memory,
-│                         # SessionStore (F3 + per-session history, timeline_json, scratchpad & overrides),
-│                         # non-deadlocking HitlGate, and per-session Planner/Executor/Critic engine
-├── local-agent-cli/      # Terminal REPL, slash commands (/light, /deep, /critic, /web, /skills,
-│                         # /skill, /sessions, /memory), setup wizard, ANSI diff & metrics UI
+│                         # ContextCompactor, ScratchpadManager, 28 unified workspace/doc/vision/
+│                         # process/web/skill/artifact/schedule tools, CapabilityRouter,
+│                         # SkillRegistry (SKILL.md + GitHub tarball importer), Vision image prep,
+│                         # Artifacts store, Cron Scheduler, Voice client (STT/TTS),
+│                         # 5 multimodal UTF-8 streaming providers, SQLite FTS5 + vector RAG,
+│                         # SessionStore (history, timeline_json, scratchpad, uploads, overrides),
+│                         # non-deadlocking HitlGate, and Planner/Executor/Critic engine
+├── local-agent-cli/      # Terminal REPL, slash commands, setup wizard, ANSI diff & metrics UI
 └── local-agent-daemon/   # Dual-mode axum HTTP/JSON + strict UTF-8 SSE server:
-                          #   local-agent-service: windowless Windows background server
+                          #   local-agent-service: windowless Windows background server + voice supervisor
                           #   --serve:             persistent localhost + Tailscale host serving web/dist
                           #   (default):           127.0.0.1:0 ephemeral sidecar + stdout JSON handshake
-                          #   Includes PresenceRegistry, LocalGpuLock, reconnectable SSE, CSRF guard
+                          #   Includes v2_routes (streaming uploads, artifacts, schedules, voice),
+                          #   PresenceRegistry, LocalGpuLock, reconnectable SSE, CSRF guard
 prompts/
 ├── system_light.txt      # Minimal general-purpose Light Assistant prompt
 └── system_deep.txt       # Thorough general-purpose Deep Assistant prompt
 skills/                   # 5 built-in starter SKILL.md playbooks (auto-seeded into <data_dir>/skills/)
+scripts/
+├── voice-server/         # Native Windows/macOS CPU voice worker (faster-whisper + Kokoro-82M)
+├── macos/                # macOS foreground Terminal build/run scripts
+└── *.{ps1,cmd}           # Windows 11 service, start/stop/status & firewall scripts
 web/                      # Responsive desktop & mobile Web GUI + installable PWA
-                          # (React 19 + Vite 8 + TypeScript 7 + Tailwind CSS v4 + KaTeX + QR)
-scripts/                  # Windows 11 service/firewall scripts (.ps1/.cmd) & macOS foreground scripts
+                          # (React 19 + Vite 8 + TypeScript 7 + Tailwind CSS v4 + KaTeX + Mermaid + QR)
 ```
 
-### Supported AI Providers (5)
+### Supported AI Providers (5 — All Multimodal Vision-Ready)
 1. **Magnitude** *(Local — uses `LocalGpuLock`)*: `/inference/v1`, supports bare IP normalization (`100.64.0.10` → `http://100.64.0.10:10100/inference/v1`)
 2. **OpenAI-Compatible / LM Studio** *(Local — uses `LocalGpuLock`)*: `http://127.0.0.1:1234/v1`
 3. **Local Ollama** *(Local — uses `LocalGpuLock`)*: NDJSON `/api/chat` + optional local embeddings
 4. **OpenRouter** *(Cloud — runs concurrently)*: OpenRouter attribution headers + API key support
-5. **Google Gemini** *(Cloud — runs concurrently)*: `streamGenerateContent?alt=sse` + function declarations + optional Google Search Grounding
-
-### Core Capabilities (`F1`–`F6` + v1.5)
-- **Zero UTF-8 Mojibake:** Incremental byte-level UTF-8 decoding (`Utf8LineBuffer`), explicit `text/event-stream; charset=utf-8` SSE framing, and strict `TextDecoder("utf-8")` parsing in the frontend.
-- **Responsive Desktop & Mobile Design:** 3-pane desktop layout (Sessions/Files sidebar + Chat Canvas + Live Inspector showing Pinned Facts, Rolling Summary, Continuity Ledger, DAG & Evidence) adapting to `100dvh` mobile screens with QR pairing and PWA support.
-- **F1 (`search_in_files`):** Bounded ripgrep-style regex/literal content search across workspaces.
-- **F2 (`write_file`):** Workspace-guarded file creation & append mode with word-count telemetry (`words_written`, `total_file_words`) and HITL diff approval.
-- **F3 (`SessionStore`):** SQLite multi-session persistence storing full conversation history, per-session working memory (`scratchpad_json`), and per-session settings (`overrides_json`).
-- **F4 (`DiffPreview`):** Visual before/after diff previews attached to `edit_file_lines` and `write_file` HITL approval cards.
-- **F5 (`UsageMetrics`):** Live `tok/s`, TTFT (`ttft_ms`), and context utilization telemetry bar.
-- **F6 (`list_workspace_tree` & Per-Session Folder Switcher):** Expandable workspace file tree, XSS-safe syntax-highlighted Quick Preview, `@Mention`, and remote host folder browser (`GET /v1/workspace/browse`).
+5. **Google Gemini** *(Cloud — runs concurrently)*: `streamGenerateContent?alt=sse` + function declarations + inline Vision + optional Google Search Grounding
 
 ---
 
@@ -119,8 +105,9 @@ scripts/                  # Windows 11 service/firewall scripts (.ps1/.cmd) & ma
 - **Rust `1.85+`** (`edition = "2024"`, tested on `1.100.1`): [rustup.rs](https://rustup.rs)
 - **Windows C++ Build Tools *(Windows only)*:** [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with **Desktop development with C++**
 - **Node.js `20+` LTS & `npm`** (tested on Node `26.x` LTS)
+- **Python `3.10–3.12` *(optional, for local CPU Neural Voice)*:** Native Windows or macOS Python — see [`VOICE_SETUP.md`](VOICE_SETUP.md)
 - **At least one AI provider:** local **Magnitude**, **LM Studio**, or **Ollama**, or an API key for **OpenRouter** or **Google Gemini**
-- **Tailscale *(optional)*:** for remote desktop/phone access across devices (`tailscale.com`)
+- **Tailscale *(optional)*:** for remote desktop/phone access and HTTPS mobile microphone support (`tailscale.com`)
 
 ---
 
@@ -132,9 +119,10 @@ cd Local-Agent-Rs
 ```
 
 1. Follow the **Windows 11**, **macOS**, or **Linux** build & launch steps below.
-2. Open `http://127.0.0.1:7860` on the host machine (localhost is auto-authenticated by default).
-3. Click **Settings** (gear icon) to configure your AI provider(s), choose your Web Search backend (`DuckDuckGo`, `SearXNG`, or `Gemini Grounding`), and tune Local Lock policy if needed.
-4. Pick **Light** or **Deep** mode in the toolbar, open **Skills** to enable or import `SKILL.md` packs from GitHub, pick your session folder, and start working.
+2. *(Optional — Local Voice)* Run `powershell -ExecutionPolicy Bypass -File .\scripts\voice-server\setup-voice.ps1` once on Windows (or follow [`VOICE_SETUP.md`](VOICE_SETUP.md) on macOS) to install native CPU `faster-whisper` + `Kokoro-82M`.
+3. Open `http://127.0.0.1:7860` on the host machine (localhost is auto-authenticated by default).
+4. Click **Settings** (gear icon) to configure your AI provider(s), Web Search backend (`DuckDuckGo`, `SearXNG`, or `Gemini Grounding`), Voice settings (`Kokoro` voice/speed & Hands-Free silence timeout), and Local Lock policy.
+5. Pick **Light** or **Deep** mode, attach any files/images with the paperclip or drag-and-drop, open **Schedules** for recurring automations, or tap **Voice** for hands-free neural voice chat.
 
 ---
 
@@ -162,10 +150,10 @@ All scripts include `.cmd` wrappers so they work cleanly under default PowerShel
 # Open the Web GUI right on the Windows 11 host in an app window
 .\scripts\open-gui.cmd
 
-# Check live status, Local / Tailscale / MagicDNS URLs, and access token
+# Check live status, Local / Tailscale / MagicDNS / HTTPS URLs, Voice status, and access token
 .\scripts\status-workspace.cmd
 
-# Start or stop manually
+# Start or stop manually (automatically supervises the local CPU voice worker if installed)
 .\scripts\start-workspace.cmd
 .\scripts\stop-workspace.cmd
 
@@ -173,17 +161,20 @@ All scripts include `.cmd` wrappers so they work cleanly under default PowerShel
 .\scripts\uninstall-service.cmd
 ```
 
-### Tailscale Access & Shared-LAN Isolation
-1. Click **Tailscale QR** in the top bar on the host to scan the pairing QR code from your phone — or open `http://<tailscale-ip>:7860` and enter the access token shown by `.\scripts\status-workspace.cmd`.
-2. **Keep services hidden from shared/campus LAN while reachable over Tailscale (recommended):**
+### Tailscale Access, HTTPS Voice & Shared-LAN Isolation
+1. **Remote Access & Phone Voice (Recommended):** Enable Tailscale's built-in tailnet-only HTTPS proxy once:
+   ```powershell
+   tailscale serve --bg 7860
+   ```
+   Then open **`https://<your-host>.<your-tailnet>.ts.net`** on your phone or laptop (required by iOS Safari & Android Chrome for microphone access; session cookies automatically set `Secure` over HTTPS). Plain `http://127.0.0.1:7860` and `http://<tailscale-ip>:7860` keep working untouched.
+2. **QR Pairing:** Click **Tailscale QR** in the top bar on the host to scan from your phone — or enter the access token shown by `.\scripts\status-workspace.cmd`.
+3. **Keep services hidden from shared/campus LAN while reachable over Tailscale:**
    - Set your Wi-Fi / Ethernet Windows network profile to **`Public`** and keep the **`Tailscale`** interface set to **`Private`**.
    - Run the firewall helper once in an Administrator PowerShell:
      ```powershell
      powershell -ExecutionPolicy Bypass -File .\scripts\setup-firewall.ps1
      ```
-     This allows inbound TCP `7860` strictly on the `Private` profile from the Tailscale CGNAT subnet (`100.64.0.0/10`) and `127.0.0.1`.
-   - Or use Tailscale Serve HTTPS directly: `tailscale serve --bg 7860` (session cookies automatically set `Secure` over HTTPS).
-3. **iPhone / iPad PWA:** Open your Tailscale URL in Safari → tap **Share** → **Add to Home Screen**.
+4. **iPhone / iPad PWA:** Open your Tailscale HTTPS URL in Safari → tap **Share** → **Add to Home Screen**.
 
 ---
 
@@ -214,7 +205,7 @@ cargo build --release --workspace
 
 ## Configuration, Data Paths & Environment Variables
 
-`config.toml`, SQLite databases (`memory.db`, `sessions.db`), global skills (`skills/`), per-session scratchpads (`scratchpads/`), offloaded observations (`observations/`), and logs are created automatically on first run:
+`config.toml`, SQLite databases (`memory.db`, `sessions.db`), global skills (`skills/`), per-session uploads (`uploads/`), artifacts (`artifacts/`), scratchpads (`scratchpads/`), offloaded observations (`observations/`), optional local voice venv/models (`voice-venv/`, `voice-models/`), and logs are stored cleanly in:
 
 - **Windows:** `%LOCALAPPDATA%\LocalAgent\`
 - **macOS:** `~/Library/Application Support/LocalAgent/`
@@ -225,12 +216,14 @@ cargo build --release --workspace
 | Variable | Purpose |
 |---|---|
 | `OPENROUTER_API_KEY` | Fallback API key for OpenRouter |
-| `GEMINI_API_KEY` | Fallback API key for Google Gemini (also reused by Gemini Web Search Grounding) |
+| `GEMINI_API_KEY` | Fallback API key for Google Gemini (also reused by Gemini Web Search Grounding & optional Gemini STT) |
 | `OPENAI_API_KEY` | Fallback API key for OpenAI-Compatible endpoints |
 | `MAGNITUDE_API_KEY` | Optional Bearer key for Magnitude servers |
 | `LOCAL_AGENT_CONFIG` | Custom path to `config.toml` |
 | `LOCAL_AGENT_TOKEN` | Explicit remote access token for `--serve` mode |
 | `LOCAL_AGENT_WEB_DIR` | Custom path to built `web/dist` static assets |
+| `LOCAL_AGENT_VOICE_PORT` | Optional override for local voice worker port (default `8178`) |
+| `LOCAL_AGENT_WHISPER_MODEL` | Optional faster-whisper model name (default `base`) |
 
 ---
 
@@ -242,7 +235,7 @@ cargo build --release --workspace
 
 ### Lint & Test Commands
 ```bash
-# Strict lint & offline workspace test suite (64 tests)
+# Strict lint & offline workspace test suite (68 tests)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
@@ -260,6 +253,7 @@ cargo run -p local-agent-cli
 ---
 
 ## More Docs & License
+- [`VOICE_SETUP.md`](VOICE_SETUP.md) — Native CPU Local Neural Voice (`faster-whisper` + `Kokoro-82M`) & Tailscale HTTPS mobile voice guide
 - [`SEARXNG_SETUP.md`](SEARXNG_SETUP.md) — Self-hosted local SearXNG setup & management guide (WSL2 Ubuntu, zero Docker)
 - [`tools/colab-bridge/README.md`](tools/colab-bridge/README.md) — Optional Google Colab GPU bridge (`G4` / `A100` / `L4` / `T4`) via official `google-colab-cli`
 - [`PROGRESS.md`](PROGRESS.md) — Stage-by-stage build, audit & verification log
