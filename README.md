@@ -61,6 +61,45 @@
 
 ## Architecture
 
+```mermaid
+flowchart TB
+    subgraph Clients["Clients (Desktop, Phone & Terminal)"]
+        PWA["React 19 + Vite PWA<br/>(Artifacts, Mermaid, Widgets, VoiceBar)"]
+        CLI["local-agent-cli<br/>(Terminal REPL & Setup Wizard)"]
+    end
+
+    subgraph Daemon["local-agent-daemon / local-agent-service.exe (Axum HTTP + UTF-8 SSE)"]
+        AUTH["Auth, CSRF & Tailscale Serve HTTPS"]
+        PRES["PresenceRegistry & LocalGpuLock"]
+        V2["v2 Routes: Streaming Uploads, Artifacts, Schedules, Voice"]
+    end
+
+    subgraph Core["local-agent-core (Rust 2024)"]
+        ENG["Light & Deep Agent Engine<br/>(Planner / Executor / Critic + Capability Router)"]
+        TOOLS["28 Unified Tools + SKILL.md Registry<br/>(Pure-Rust Docs, Atomic Edits, Web Search, Processes)"]
+        STORE["SQLite Store<br/>(FTS5 + Vector RAG, Sessions, Timeline, Cron Scheduler)"]
+        HITL["Non-Deadlocking HitlGate & DiffPreview"]
+    end
+
+    subgraph Backends["Local & Cloud Backends"]
+        LOCAL["Local LLM Providers<br/>(Magnitude, LM Studio, Ollama)"]
+        CLOUD["Cloud LLM Providers<br/>(OpenRouter, Google Gemini)"]
+        VOICE["CPU Neural Voice Worker :8178<br/>(faster-whisper + Kokoro-82M, 0 MB VRAM)"]
+        COLAB["Optional Colab GPU Bridge :1235<br/>(google-colab-cli)"]
+    end
+
+    PWA <-->|"UTF-8 SSE / REST / Tailscale HTTPS"| Daemon
+    CLI <-->|"Direct / Sidecar"| Core
+    Daemon <--> Core
+    ENG --> TOOLS
+    ENG --> STORE
+    ENG --> HITL
+    ENG --> LOCAL
+    ENG --> CLOUD
+    V2 --> VOICE
+    LOCAL -.-> COLAB
+```
+
 ```text
 crates/
 ├── local-agent-core/     # Config (TOML), KV-cache context budgeting & disk-offload masking,
